@@ -1,23 +1,20 @@
 import os
 import json
 import sqlite3
-import re
 import time
 import threading
 import random
 import vk_api
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 
-# === НАСТРОЙКИ ===
-TOKEN = os.environ.get('VK_TOKEN')
-GROUP_ID = os.environ.get('VK_GROUP_ID')
-ADMIN_ID = os.environ.get('ADMIN_ID')
+# ==========================================
+# ВАШИ ДАННЫЕ
+# ==========================================
+TOKEN = 'vk1.a.-miXnjXvLayTUbyyM0kvOUIkYzMihnrxROQVugARKmQm4UbcsijhZvgdulN0bGUbkat-ctjXqK8Ii5CTpBpMtqKHOgwxO02O_JMu_Sa3LwVpVfltVYMkX9-8xxApn4SLWAT1JrsMDv9Bjba4OswnhA8fy_VxDdxXw6rctXXMIHJS9tURyExDkrwYJUsJjLjLVhuzYAI8zwaiETNXLO5rFw'
+GROUP_ID = 243802986
+ADMIN_ID = 0 
 
-if not TOKEN: TOKEN = "ВАШ_ТОКЕН_СЮДА"
-if not GROUP_ID: GROUP_ID = 243802986
-if not ADMIN_ID: ADMIN_ID = 0
-
-DB_PATH = 'bot.db'
+DB_PATH = '/tmp/bot.db'
 
 ADMIN_LINK = "https://vk.ru/id1120837312"
 CHAT_LINKS = {
@@ -27,39 +24,12 @@ CHAT_LINKS = {
     'subscribe': 'https://vk.me/join/4zbXtPN51HAI5D3esLz7U3cgikuWoTQ6W74=',
 }
 
-RULES_TEXTS = {
-    'repost': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐏𝐄𝝥𝐎𝐂𝐓-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно репостим посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим репостнуть обязательные VIP─посты.\n\nОт количества репостов Ваших постов зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-    'like': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐋𝐀𝐘𝐊-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно лайкаем посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим поставить лайк на обязательные VIP─посты.\n\nОт количества лайков на Ваших постах зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-    'comment': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐂𝐎𝐌𝐌𝐄𝐍𝐓-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно комментируем посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим прокомментировать обязательные VIP─посты.\n\nОт количества комментариев под Вашими постами зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-    'subscribe': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐒𝐔𝐁𝐒𝐂𝐑𝐈𝐁𝐄-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно подписываемся на сообщества друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим подписаться на обязательные VIP─сообщества.\n\nОт количества подписчиков Вашего сообщества зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-}
-
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute('CREATE TABLE IF NOT EXISTS queue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER)')
-    c.execute('CREATE TABLE IF NOT EXISTS vip_links (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER, expires_at INTEGER DEFAULT 0)')
-    c.execute('CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)')
-    conn.commit()
-    conn.close()
-
-init_db()
-
-def check_is_admin(user_id):
-    if str(user_id) == str(ADMIN_ID): return True
-    conn = sqlite3.connect(DB_PATH); c = conn.cursor()
-    c.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
-    row = c.fetchone(); conn.close()
-    return bool(row)
-
-def get_keyboard(is_admin=False):
+def get_keyboard():
     buttons = [
         [{"action": {"type": "text", "label": "💬 Наши чаты"}, "color": "primary"}],
         [{"action": {"type": "text", "label": "💎 Заказать VIP"}, "color": "positive"}],
         [{"action": {"type": "text", "label": "📜 Правила чата"}, "color": "secondary"}]
     ]
-    if is_admin:
-        buttons.append([{"action": {"type": "text", "label": "👑 Админка"}, "color": "negative"}])
     return json.dumps({"one_time": False, "buttons": buttons}, ensure_ascii=False)
 
 def get_inline_keyboard():
@@ -74,8 +44,7 @@ def get_inline_keyboard():
     }
     return json.dumps(inline_kb, ensure_ascii=False)
 
-def send_message(vk, peer_id, text, keyboard=None, is_inline=False):
-    # Генерируем уникальный random_id для каждого сообщения
+def send_message(vk, peer_id, text, keyboard=None):
     rid = random.randint(1, 2147483647)
     try:
         if keyboard:
@@ -83,68 +52,53 @@ def send_message(vk, peer_id, text, keyboard=None, is_inline=False):
         else:
             vk.messages.send(peer_id=peer_id, message=text, random_id=rid)
     except Exception as e:
-        print(f"Ошибка отправки сообщения: {e}")
+        print(f"ОШИБКА ОТПРАВКИ: {e}", flush=True)
 
 def process_message(vk, event):
     try:
         message = event.obj.message
         peer_id = message['peer_id']
-        user_id = message['from_id']
         text = message.get('text', '').strip()
-        is_admin = check_is_admin(user_id)
         
-        print(f"DEBUG: Пришло сообщение: '{text}' от {user_id}")
+        print(f"ПОЛУЧЕНО: '{text}'", flush=True)
         
         if not text: return
 
-        # --- АДМИНКА ---
-        if is_admin:
-            if text.lower() == '/clear':
-                conn = sqlite3.connect(DB_PATH); c = conn.cursor(); c.execute("DELETE FROM queue"); conn.commit(); conn.close()
-                send_message(vk, peer_id, "🧹 Очередь очищена!", get_keyboard(True))
-                return
-            elif text.lower() in ['👑 админка', '/admin']:
-                help_text = "👑 **Админка**\n\n`/clear` - очистить\n`/queue` - очередь"
-                send_message(vk, peer_id, help_text, get_keyboard(True))
-                return
-
-        # --- ПОЛЬЗОВАТЕЛЬСКИЕ КОМАНДЫ ---
-        if text.lower() in ['/start', 'начать', 'привет', '📜 правила']:
-            help_text = "🪷 **Привет!**\n\nОтправьте ссылку на пост ВК. Чтобы добавить её, лайкните VIP-посты и последнюю ссылку в очереди."
-            send_message(vk, peer_id, help_text, get_keyboard(is_admin))
+        if text.lower() in ['/start', 'начать', 'привет']:
+            help_text = "🪷 **Привет!**\n\nОтправьте ссылку на пост ВК."
+            send_message(vk, peer_id, help_text, get_keyboard())
             time.sleep(0.3)
             send_message(vk, peer_id, "👇 Наши чаты:", get_inline_keyboard())
             return
         
-        elif text.lower() in ['💬 наши чаты', 'наши чаты', 'чаты']:
-            send_message(vk, peer_id, "👇 Нажмите на кнопку ниже:", get_keyboard(is_admin))
+        elif text.lower() in ['💬 наши чаты', 'чаты']:
+            send_message(vk, peer_id, "👇 Нажмите на кнопку ниже:", get_keyboard())
             time.sleep(0.3)
             send_message(vk, peer_id, "Наши чаты:", get_inline_keyboard())
             return
 
         elif text.lower() in ['💎 заказать vip', 'заказать vip']:
-            send_message(vk, peer_id, f"💎 Пишите админу:\n👉 {ADMIN_LINK}", get_keyboard(is_admin))
+            send_message(vk, peer_id, f"💎 Пишите админу:\n👉 {ADMIN_LINK}", get_keyboard())
             return
 
-        elif text.lower() in ['📜 правила чата', 'правила чата']:
-            for key in ('repost', 'like', 'comment', 'subscribe'):
-                send_message(vk, peer_id, RULES_TEXTS[key], get_keyboard(is_admin))
-                time.sleep(0.3)
-            return
-
-        send_message(vk, peer_id, "Хаген вас не понял. Используйте кнопки.", get_keyboard(is_admin))
+        send_message(vk, peer_id, "Используйте кнопки внизу экрана.", get_keyboard())
 
     except Exception as e:
-        print(f"КРИТИЧЕСКАЯ ОШИБКА В ОБРАБОТКЕ: {e}")
+        print(f"ОШИБКА ПРИ ОБРАБОТКЕ: {e}", flush=True)
 
 def main():
-    print("Запуск бота...")
-    vk_session = vk_api.VkApi(token=TOKEN)
-    vk = vk_session.get_api()
-    longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
+    print("=== ЗАПУСК БОТА ===", flush=True)
     
-    print("Бот успешно запущен и слушает сообщения!")
-    
+    try:
+        vk_session = vk_api.VkApi(token=TOKEN)
+        vk = vk_session.get_api()
+        longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
+        print("=== УСПЕШНО ПОДКЛЮЧЕНО К LONG POLL ===", flush=True)
+    except Exception as e:
+        print(f"!!! ОШИБКА ПОДКЛЮЧЕНИЯ: {e} !!!", flush=True)
+        return
+
+    print("Бот слушает сообщения...", flush=True)
     for event in longpoll.listen():
         if event.type == VkBotEventType.MESSAGE_NEW:
             threading.Thread(target=process_message, args=(vk, event), daemon=True).start()
