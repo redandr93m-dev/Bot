@@ -22,8 +22,8 @@ USER_TOKEN = 'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzf
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 
-# Защита от спама
-_VERIFY_LOCK = threading.Lock()
+# Защита от параллельных проверок
+_VERIFY_IN_PROGRESS = set()
 
 # =====================================================================
 # БАЗА ДАННЫХ И КЕШ
@@ -148,30 +148,34 @@ def add_to_queue(vk, peer_id, user_id, link, owner_id, item_id):
 # ФОНОВАЯ ПРОВЕРКА (ТАЙМЕРЫ)
 # =====================================================================
 def check_vip_background(vk, peer_id, user_id, vip_owner, vip_item, wait_time=90):
-    time.sleep(wait_time) # Ждем 1.5 минуты
+    time.sleep(wait_time) 
     
-    with _VERIFY_LOCK:
-        row = db_exec("SELECT link FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
-        if not row: return
+    row = db_exec("SELECT link FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
+    if not row: 
+        _VERIFY_IN_PROGRESS.discard(user_id)
+        return
 
     is_liked = check_like(user_id, 'post', vip_owner, vip_item)
     
     if is_liked is None:
         send_msg(vk, peer_id, "⚠️ Ошибка проверки лайка. Попробуйте позже.", delete_after=60)
+        _VERIFY_IN_PROGRESS.discard(user_id)
         return
     if is_liked is False:
         send_msg(vk, peer_id, "❌ Вы не поставили лайк на VIP-пост! Отправьте ссылку заново.", delete_after=120)
         db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+        _VERIFY_IN_PROGRESS.discard(user_id)
         return
 
     start_step2(vk, peer_id, user_id, wait_time=wait_time)
 
 def check_queue_background(vk, peer_id, user_id, wait_time=90):
-    time.sleep(wait_time) # Ждем 1.5 минуты
+    time.sleep(wait_time) 
     
-    with _VERIFY_LOCK:
-        row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
-        if not row: return
+    row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
+    if not row: 
+        _VERIFY_IN_PROGRESS.discard(user_id)
+        return
 
     link, owner_id, item_id = row[0]
     queue_items = db_exec("SELECT owner_id, item_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
@@ -184,23 +188,22 @@ def check_queue_background(vk, peer_id, user_id, wait_time=90):
                 failed_links.append(f"vk.com/wall{q_owner}_{q_item}")
             elif res is None:
                 send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
+                _VERIFY_IN_PROGRESS.discard(user_id)
                 return
-            time.sleep(0.5) # Пауза между запросами
+            time.sleep(0.3) 
 
         if failed_links:
             links_text = "\n".join(failed_links)
             send_msg(vk, peer_id, f"❌ Вы пропустили лайки на эти посты:\n{links_text}\n\nОтправьте ссылку заново.", delete_after=120)
             db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+            _VERIFY_IN_PROGRESS.discard(user_id)
             return
 
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
     add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
+    _VERIFY_IN_PROGRESS.discard(user_id)
 
 def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
-    # СРАЗУ УДАЛЯЕМ ССЫЛКУ ПОЛЬЗОВАТЕЛЯ
-    try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
-    except: pass
-
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
     db_exec("INSERT INTO verify_temp (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, link_text, owner_id, item_id))
 
@@ -220,6 +223,7 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
     )
     
     send_msg(vk, peer_id, task_text, delete_after=360)
+    _VERIFY_IN_PROGRESS.add(user_id)
     threading.Thread(target=check_vip_background, args=(vk, peer_id, user_id, v_owner, v_item), daemon=True).start()
 
 def start_step2(vk, peer_id, user_id, wait_time=90):
@@ -244,6 +248,7 @@ def start_step2(vk, peer_id, user_id, wait_time=90):
             link, owner_id, item_id = row[0]
             db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
             add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
+        _VERIFY_IN_PROGRESS.discard(user_id)
 
 # =====================================================================
 # ОБРАБОТКА СООБЩЕНИЙ
@@ -260,7 +265,6 @@ def process_message(vk, event):
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
-        # --- АДМИНКА ---
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
@@ -273,12 +277,9 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, q_text)
                 return
 
-        # --- ПОИСК ССЫЛКИ ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
-            # Проверяем, не завис ли пользователь в процессе
-            row = db_exec("SELECT 1 FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
-            if row:
+            if user_id in _VERIFY_IN_PROGRESS:
                 send_msg(vk, peer_id, "⏳ Вы уже в процессе добавления ссылки. Подождите.", delete_after=30)
                 return
                 
