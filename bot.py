@@ -15,6 +15,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
+# Ссылка на VIP-пост (просто для теста, если нет в БД)
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
@@ -108,8 +109,32 @@ def get_inline_keyboard(action_type="step1"):
     return json.dumps({"inline": True, "buttons": buttons}, ensure_ascii=False)
 
 # =====================================================================
-# ЛОГИКА ПРОВЕРКИ (3 ШАГА)
+# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ
 # =====================================================================
+def add_to_queue(vk, peer_id, user_id, link, owner_id, item_id):
+    """Добавляет в очередь. Если > 15, удаляет самую старую (первую)"""
+    count = db_exec("SELECT COUNT(*) FROM queue", fetch=True)[0][0]
+    
+    if count >= 15:
+        # Находим самую старую запись (с минимальным ID)
+        oldest = db_exec("SELECT id FROM queue ORDER BY id ASC LIMIT 1", fetch=True)
+        if oldest:
+            db_exec("DELETE FROM queue WHERE id = ?", (oldest[0][0],))
+            print(f"Очередь переполнена. Удалена самая старая ссылка.", flush=True)
+
+    db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, 'post', ?, ?)", 
+            (user_id, link, owner_id, item_id))
+    
+    user_name = get_user_name(vk, user_id)
+    success_text = (
+        f"👤 **{user_name}**, всё выполнено.\n"
+        f"⏳ Ждём вас через **5 публикаций**.\n"
+        f"🙏 Спасибо за Вашу активность.\n\n"
+        f"─────────────────────\n"
+        f"👇 Ваша ссылка добавлена в очередь:\n{link}"
+    )
+    send_msg(vk, peer_id, success_text, delete_after=360)
+
 def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
     try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
     except: pass
@@ -131,7 +156,7 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
     if msg_id_step1:
         _STEP1_MSG_IDS[user_id] = msg_id_step1
 
-def start_step2(vk, peer_id, user_id, event_id):
+def start_step2(vk, peer_id, user_id):
     if user_id in _STEP1_MSG_IDS:
         try: vk.messages.delete(message_ids=_STEP1_MSG_IDS[user_id], delete_for_all=True)
         except: pass
@@ -144,16 +169,20 @@ def start_step2(vk, peer_id, user_id, event_id):
         for i, item in enumerate(queue_items, 1):
             user_name = get_user_name(vk, item[1])
             q_text += f"{i}. [{user_name}] {item[0]}\n"
+            
+        task_text = (
+            f"{q_text}\n"
+            f"⏳ **На выполнение дается 6 минут.**\n"
+            f"После выполнения нажмите кнопку ниже."
+        )
+        send_msg(vk, peer_id, task_text, get_inline_keyboard("step2"), delete_after=360)
     else:
-        q_text = "🔍 **Шаг 2:** Очередь пока пуста, пропускаем этот шаг.\n"
-
-    task_text = (
-        f"{q_text}\n"
-        f"⏳ **На выполнение дается 6 минут.**\n"
-        f"После выполнения нажмите кнопку ниже."
-    )
-    
-    send_msg(vk, peer_id, task_text, get_inline_keyboard("step2"), delete_after=360)
+        # Если очередь ПУСТАЯ, то сразу принимаем ссылку
+        row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
+        if row:
+            link, owner_id, item_id = row[0]
+            db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+            add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
 
 # =====================================================================
 # ОБРАБОТКА СООБЩЕНИЙ
@@ -174,6 +203,21 @@ def process_message(vk, event):
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
         if is_banned and not is_admin: return
+
+        # --- ОБРАБОТКА НАЖАТИЙ КНОПОК КАК ТЕКСТА ---
+        if '✅ я выполнил vip' in text.lower():
+            start_step2(vk, peer_id, user_id)
+            return
+            
+        if '✅ я выполнил очередь' in text.lower():
+            row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
+            if row:
+                link, owner_id, item_id = row[0]
+                db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+                add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
+            else:
+                send_msg(vk, peer_id, "⚠️ Сессия истекла. Отправьте ссылку заново.", delete_after=60)
+            return
 
         # --- АДМИНКА ---
         if is_admin:
@@ -217,32 +261,25 @@ def process_message(vk, event):
                 except: send_msg(vk, peer_id, "Формат: /del 1")
                 return
 
-        # --- ПОИСК ССЫЛКИ НА ПОСТ / ВИДЕО / КЛИП ---
+        # --- ПОИСК ССЫЛКИ ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
             owner_id, item_id = int(m.group(2)), int(m.group(3))
             
-            # ЗАГЛУШКА: Лимит на одного человека отключен (для теста)
-            # count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
-            # if count_user > 0:
-            #     send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
-
-            count_queue = db_exec("SELECT COUNT(*) FROM queue", fetch=True)[0][0]
-            if count_queue >= 15:
-                send_msg(vk, peer_id, "❌ Очередь переполнена (макс 15).", delete_after=60); return
+            # Проверка, чтобы юзер не спамил (если уже есть в очереди)
+            count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
+            if count_user > 0:
+                send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
 
             start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
             return
 
-        # --- НЕВЕРНАЯ ССЫЛКА (ПРОФИЛИ) ---
+        # --- НЕВЕРНАЯ ССЫЛКА ---
         if 'vk.com/' in text or 'vk.ru/' in text:
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
             except: pass
             send_msg(vk, peer_id, "❌ Нужна ссылка на конкретный пост, видео или клип.", delete_after=60)
             return
-
-        # ОСТАЛЬНЫЕ КОМАНДЫ (ЧАТЫ И ПРИВЕТСТВИЯ) ОТКЛЮЧЕНЫ ДЛЯ ТЕСТА
-        # if text.lower() in ['/start', 'привет']: ...
 
     except Exception as e:
         print(f"ОШИБКА ПРИ ОБРАБОТКЕ: {e}", flush=True)
@@ -264,26 +301,14 @@ def process_message_event(vk, event):
         cmd = payload.get('cmd')
 
         if cmd == 'step1_done':
-            # Сразу отправляем шаг 2
-            start_step2(vk, peer_id, user_id, event_id)
+            start_step2(vk, peer_id, user_id)
 
         elif cmd == 'step2_done':
             row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
             if row:
                 link, owner_id, item_id = row[0]
-                
-                db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, 'post', ?, ?)", (user_id, link, owner_id, item_id))
                 db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
-                
-                user_name = get_user_name(vk, user_id)
-                success_text = (
-                    f"👤 **{user_name}**, всё выполнено.\n"
-                    f"⏳ Ждём вас через **5 публикаций**.\n"
-                    f"🙏 Спасибо за Вашу активность.\n\n"
-                    f"─────────────────────\n"
-                    f"👇 Ваша ссылка добавлена в очередь:\n{link}"
-                )
-                send_msg(vk, peer_id, success_text, delete_after=360)
+                add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
             else:
                 send_msg(vk, peer_id, "⚠️ Сессия истекла. Отправьте ссылку заново.", delete_after=60)
 
