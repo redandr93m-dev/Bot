@@ -15,7 +15,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# Ссылка на VIP-пост
+# Ссылка на VIP-пост (замени на свой)
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
@@ -77,6 +77,26 @@ init_db()
 # =====================================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =====================================================================
+# ВОТ ТЕ САМЫЕ ФУНКЦИИ, КОТОРЫХ НЕ ХВАТАЛО
+def check_is_admin(user_id):
+    if str(user_id) == str(ADMIN_ID): return True
+    row = db_exec("SELECT 1 FROM admins WHERE user_id = ?", (user_id,), fetch=True)
+    return bool(row)
+
+def check_is_banned(user_id):
+    row = db_exec("SELECT 1 FROM bans WHERE user_id = ?", (user_id,), fetch=True)
+    return bool(row)
+
+def get_keyboard(is_admin=False):
+    buttons = [
+        [{"action": {"type": "text", "label": "💬 Наши чаты"}, "color": "primary"}],
+        [{"action": {"type": "text", "label": "💎 Заказать VIP"}, "color": "positive"}],
+        [{"action": {"type": "text", "label": "📜 Правила чата"}, "color": "secondary"}]
+    ]
+    if is_admin:
+        buttons.insert(0, [{"action": {"type": "text", "label": "👑 Панель админа"}, "color": "negative"}])
+    return json.dumps({"one_time": False, "buttons": buttons}, ensure_ascii=False)
+
 def get_user_name(vk, user_id):
     global _USER_NAME_CACHE
     if user_id in _USER_NAME_CACHE:
@@ -92,7 +112,6 @@ def get_user_name(vk, user_id):
     return f"id{user_id}"
 
 def delete_msg_after_delay(vk, peer_id, msg_id, delay=360):
-    """Удаляет сообщение через указанное время (6 минут = 360 сек)"""
     def _delete():
         time.sleep(delay)
         try:
@@ -129,16 +148,31 @@ def get_inline_keyboard(action_type="chats"):
         ]
     return json.dumps({"inline": True, "buttons": buttons}, ensure_ascii=False)
 
+def get_photo_attachment(vk):
+    global _PHOTO_CACHE
+    if _PHOTO_CACHE is not None: return _PHOTO_CACHE
+    try:
+        res = vk.wall.getById(posts=f"{PHOTO_OWNER_ID}_{PHOTO_POST_ID}")
+        if res and 'items' in res:
+            post = res['items'][0]
+            if 'attachments' in post:
+                for att in post['attachments']:
+                    if att['type'] == 'photo':
+                        photo = att['photo']
+                        attach_str = f"photo{photo['owner_id']}_{photo['id']}"
+                        if 'access_key' in photo: attach_str += f"_{photo['access_key']}"
+                        _PHOTO_CACHE = attach_str
+                        return attach_str
+    except: pass
+    return None
+
 # =====================================================================
 # ЛОГИКА ПРОВЕРКИ
 # =====================================================================
 def start_verification(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
-    # 1. Удаляем сообщение пользователя с его ссылкой
-    try:
-        vk.messages.delete(message_ids=msg_id, delete_for_all=True)
+    try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
     except: pass
 
-    # 2. Формируем красивый список из 5 последних ссылок
     queue_items = db_exec("SELECT link, user_id FROM queue ORDER BY id DESC LIMIT 5", fetch=True)
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
     
@@ -150,7 +184,6 @@ def start_verification(vk, peer_id, user_id, link_text, owner_id, item_id, msg_i
     else:
         q_text = "🔍 Очередь пока пуста, пропускаем этот шаг.\n"
 
-    # 3. Отправляем сообщение с заданием (удалится через 6 минут)
     task_text = (
         f"📌 **Шаг 1 из 2:** Поставьте лайк на наш обязательный VIP-пост:\n"
         f"👉 {VIP_POST_LINK}\n\n"
@@ -196,10 +229,8 @@ def process_message(vk, event):
             return
 
         # --- ПОИСК ССЫЛКИ НА ПОСТ / ВИДЕО / КЛИП ---
-        # Ловим форматы: wall-123_456, video-123_456, clip-123_456
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
-            link_type = m.group(1)
             owner_id, item_id = int(m.group(2)), int(m.group(3))
             
             count_queue = db_exec("SELECT COUNT(*) FROM queue", fetch=True)[0][0]
@@ -214,10 +245,7 @@ def process_message(vk, event):
             return
 
         # --- НЕВЕРНАЯ ССЫЛКА (ТОЛЬКО ПРОФИЛИ) ---
-        # Если это ссылка вк, но не подошла под паттерн поста/видео/клипа
         if 'vk.com/' in text or 'vk.ru/' in text:
-            # Проверяем, не является ли это ссылкой на профиль (id123 или username)
-            # Посты мы уже отсеяли выше, значит если это vk.com/что-то без _, это профиль.
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
             except: pass
             send_msg(vk, peer_id, "❌ Нужна ссылка на конкретный пост, видео или клип (например, vk.com/wall-123_456), а не на профиль.", delete_after=60)
