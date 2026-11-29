@@ -155,10 +155,16 @@ def check_vip_background(vk, peer_id, user_id, vip_owner, vip_item, wait_time=90
         _VERIFY_IN_PROGRESS.discard(user_id)
         return
 
-    is_liked = check_like(user_id, 'post', vip_owner, vip_item)
+    is_liked = None
+    for attempt in range(3):
+        is_liked = check_like(user_id, 'post', vip_owner, vip_item)
+        if is_liked is not None:
+            break
+        time.sleep(10)
     
     if is_liked is None:
-        send_msg(vk, peer_id, "⚠️ Ошибка проверки лайка. Попробуйте позже.", delete_after=60)
+        send_msg(vk, peer_id, "⚠️ Не удалось проверить лайк (ВК перегружен или токен заблокирован). Отправьте ссылку позже.", delete_after=120)
+        db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
         _VERIFY_IN_PROGRESS.discard(user_id)
         return
     if is_liked is False:
@@ -182,15 +188,22 @@ def check_queue_background(vk, peer_id, user_id, wait_time=90):
     
     if queue_items and USER_TOKEN:
         failed_links = []
+        api_error = False
+        
         for q_owner, q_item in queue_items:
             res = check_like(user_id, 'post', q_owner, q_item)
             if res is False:
                 failed_links.append(f"vk.com/wall{q_owner}_{q_item}")
             elif res is None:
-                send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
-                _VERIFY_IN_PROGRESS.discard(user_id)
-                return
-            time.sleep(0.3) 
+                api_error = True
+                break 
+            time.sleep(0.5) 
+
+        if api_error:
+            send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
+            db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+            _VERIFY_IN_PROGRESS.discard(user_id)
+            return
 
         if failed_links:
             links_text = "\n".join(failed_links)
@@ -265,6 +278,7 @@ def process_message(vk, event):
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
+        # --- АДМИНКА ---
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
@@ -276,7 +290,19 @@ def process_message(vk, event):
                         q_text += f"ID {r[0]} | {user_name}: {r[2]}\n"
                     send_msg(vk, peer_id, q_text)
                 return
+            
+            if text.lower().startswith('/addvip '):
+                m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
+                if not m:
+                    send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`")
+                    return
+                v_owner, v_item = int(m.group(2)), int(m.group(3))
+                vip_link = text.split(maxsplit=1)[1].strip()
+                db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
+                send_msg(vk, peer_id, f"✅ VIP-пост успешно обновлен!")
+                return
 
+        # --- ПОИСК ССЫЛКИ (ДЛЯ ЮЗЕРОВ) ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
             if user_id in _VERIFY_IN_PROGRESS:
