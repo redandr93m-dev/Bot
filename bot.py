@@ -15,7 +15,6 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# Ссылка на VIP-пост (просто для теста, если нет в БД)
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
@@ -112,15 +111,20 @@ def get_inline_keyboard(action_type="step1"):
 # ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ
 # =====================================================================
 def add_to_queue(vk, peer_id, user_id, link, owner_id, item_id):
-    """Добавляет в очередь. Если > 15, удаляет самую старую (первую)"""
     count = db_exec("SELECT COUNT(*) FROM queue", fetch=True)[0][0]
     
     if count >= 15:
-        # Находим самую старую запись (с минимальным ID)
+        # Удаляем самую старую
         oldest = db_exec("SELECT id FROM queue ORDER BY id ASC LIMIT 1", fetch=True)
         if oldest:
             db_exec("DELETE FROM queue WHERE id = ?", (oldest[0][0],))
-            print(f"Очередь переполнена. Удалена самая старая ссылка.", flush=True)
+            
+            # Чтобы ID всегда были ровные (1, 2, 3...), сбрасываем автоинкремент и перенумеровываем
+            db_exec("DELETE FROM sqlite_sequence WHERE name='queue'")
+            rows = db_exec("SELECT user_id, link, type, owner_id, item_id FROM queue ORDER BY id ASC", fetch=True)
+            db_exec("DELETE FROM queue")
+            for r in rows:
+                db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", r)
 
     db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, 'post', ?, ?)", 
             (user_id, link, owner_id, item_id))
@@ -177,7 +181,6 @@ def start_step2(vk, peer_id, user_id):
         )
         send_msg(vk, peer_id, task_text, get_inline_keyboard("step2"), delete_after=360)
     else:
-        # Если очередь ПУСТАЯ, то сразу принимаем ссылку
         row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
         if row:
             link, owner_id, item_id = row[0]
@@ -250,14 +253,24 @@ def process_message(vk, event):
                 
             if text.lower() == '/clear':
                 db_exec("DELETE FROM queue")
-                send_msg(vk, peer_id, "🧹 Очередь очищена!")
+                # СБРОС ID: удаляем данные о последнем автоинкременте
+                db_exec("DELETE FROM sqlite_sequence WHERE name='queue'")
+                send_msg(vk, peer_id, "🧹 Очередь очищена! Нумерация сброшена.")
                 return
                 
             if text.lower().startswith('/del '):
                 try:
                     q_id = int(text.split()[1])
                     db_exec("DELETE FROM queue WHERE id = ?", (q_id,))
-                    send_msg(vk, peer_id, f"🗑️ Ссылка {q_id} удалена!")
+                    
+                    # Перенумеровываем оставшиеся, чтобы не было дырок в ID
+                    db_exec("DELETE FROM sqlite_sequence WHERE name='queue'")
+                    rows = db_exec("SELECT user_id, link, type, owner_id, item_id FROM queue ORDER BY id ASC", fetch=True)
+                    db_exec("DELETE FROM queue")
+                    for r in rows:
+                        db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", r)
+                        
+                    send_msg(vk, peer_id, f"🗑️ Ссылка удалена! Нумерация обновлена.")
                 except: send_msg(vk, peer_id, "Формат: /del 1")
                 return
 
@@ -266,10 +279,10 @@ def process_message(vk, event):
         if m:
             owner_id, item_id = int(m.group(2)), int(m.group(3))
             
-            # Проверка, чтобы юзер не спамил (если уже есть в очереди)
-            count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
-            if count_user > 0:
-                send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
+            # Заглушка проверки на одного юзера (для теста)
+            # count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
+            # if count_user > 0:
+            #     send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
 
             start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
             return
