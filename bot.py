@@ -21,12 +21,9 @@ USER_TOKEN = 'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzf
 
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
-ADMIN_LINK = "https://vk.ru/id1120837312"
 
 # Защита от спама
 _VERIFY_LOCK = threading.Lock()
-_VERIFY_IN_PROGRESS = set()
-_STEP_MSG_IDS = {} 
 
 # =====================================================================
 # БАЗА ДАННЫХ И КЕШ
@@ -50,7 +47,6 @@ def init_db():
     db_exec('CREATE TABLE IF NOT EXISTS queue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER)')
     db_exec('CREATE TABLE IF NOT EXISTS vip_links (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER, expires_at INTEGER DEFAULT 0)')
     db_exec('CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)')
-    db_exec('CREATE TABLE IF NOT EXISTS bans (user_id INTEGER PRIMARY KEY)')
     db_exec('CREATE TABLE IF NOT EXISTS verify_temp (user_id INTEGER PRIMARY KEY, link TEXT, owner_id INTEGER, item_id INTEGER)')
     print("=== БАЗА ДАННЫХ ИНИЦИАЛИЗИРОВАНА ===", flush=True)
 
@@ -92,11 +88,6 @@ def check_like(user_id, obj_type, owner_id, item_id):
 # =====================================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =====================================================================
-def check_is_admin(user_id):
-    if str(user_id) == str(ADMIN_ID): return True
-    row = db_exec("SELECT 1 FROM admins WHERE user_id = ?", (user_id,), fetch=True)
-    return bool(row)
-
 def get_user_name(vk, user_id):
     global _USER_NAME_CACHE
     if user_id in _USER_NAME_CACHE: return _USER_NAME_CACHE[user_id]
@@ -157,13 +148,11 @@ def add_to_queue(vk, peer_id, user_id, link, owner_id, item_id):
 # ФОНОВАЯ ПРОВЕРКА (ТАЙМЕРЫ)
 # =====================================================================
 def check_vip_background(vk, peer_id, user_id, vip_owner, vip_item, wait_time=90):
-    """Ждет 1.5 минуты, проверяет VIP, затем запускает шаг 2 или пишет ошибку"""
-    time.sleep(wait_time) # Ждем 90 секунд
+    time.sleep(wait_time) # Ждем 1.5 минуты
     
     with _VERIFY_LOCK:
         row = db_exec("SELECT link FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
-        if not row:
-            return
+        if not row: return
 
     is_liked = check_like(user_id, 'post', vip_owner, vip_item)
     
@@ -171,34 +160,24 @@ def check_vip_background(vk, peer_id, user_id, vip_owner, vip_item, wait_time=90
         send_msg(vk, peer_id, "⚠️ Ошибка проверки лайка. Попробуйте позже.", delete_after=60)
         return
     if is_liked is False:
-        if user_id in _STEP_MSG_IDS:
-            try: vk.messages.delete(message_ids=_STEP_MSG_IDS[user_id], delete_for_all=True)
-            except: pass
-            del _STEP_MSG_IDS[user_id]
-            
         send_msg(vk, peer_id, "❌ Вы не поставили лайк на VIP-пост! Отправьте ссылку заново.", delete_after=120)
         db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
         return
 
     start_step2(vk, peer_id, user_id, wait_time=wait_time)
 
-
 def check_queue_background(vk, peer_id, user_id, wait_time=90):
-    """Ждет 1.5 минуты, проверяет очередь, пишет список невыполненных или добавляет в очередь"""
-    time.sleep(wait_time) # Ждем 90 секунд
+    time.sleep(wait_time) # Ждем 1.5 минуты
     
     with _VERIFY_LOCK:
         row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
-        if not row:
-            return
+        if not row: return
 
     link, owner_id, item_id = row[0]
     queue_items = db_exec("SELECT owner_id, item_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
     
     if queue_items and USER_TOKEN:
-        send_msg(vk, peer_id, "⏳ Проверяю лайки в очереди...")
         failed_links = []
-        
         for q_owner, q_item in queue_items:
             res = check_like(user_id, 'post', q_owner, q_item)
             if res is False:
@@ -206,7 +185,6 @@ def check_queue_background(vk, peer_id, user_id, wait_time=90):
             elif res is None:
                 send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
                 return
-            
             time.sleep(0.5) # Пауза между запросами
 
         if failed_links:
@@ -218,8 +196,8 @@ def check_queue_background(vk, peer_id, user_id, wait_time=90):
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
     add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
 
-
 def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
+    # СРАЗУ УДАЛЯЕМ ССЫЛКУ ПОЛЬЗОВАТЕЛЯ
     try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
     except: pass
 
@@ -241,19 +219,10 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
         f"Пожалуйста, подождите."
     )
     
-    msg_id_step = send_msg(vk, peer_id, task_text, delete_after=360)
-    if msg_id_step:
-        _STEP_MSG_IDS[user_id] = msg_id_step
-
+    send_msg(vk, peer_id, task_text, delete_after=360)
     threading.Thread(target=check_vip_background, args=(vk, peer_id, user_id, v_owner, v_item), daemon=True).start()
 
-
 def start_step2(vk, peer_id, user_id, wait_time=90):
-    if user_id in _STEP_MSG_IDS:
-        try: vk.messages.delete(message_ids=_STEP_MSG_IDS[user_id], delete_for_all=True)
-        except: pass
-        del _STEP_MSG_IDS[user_id]
-
     queue_items = db_exec("SELECT link, user_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
     
     if queue_items:
@@ -267,10 +236,7 @@ def start_step2(vk, peer_id, user_id, wait_time=90):
             f"⏳ **У вас есть 1.5 минуты.** Бот сам проверит лайки.\n"
             f"Пожалуйста, подождите."
         )
-        msg_id_step = send_msg(vk, peer_id, task_text, delete_after=360)
-        if msg_id_step:
-            _STEP_MSG_IDS[user_id] = msg_id_step
-
+        send_msg(vk, peer_id, task_text, delete_after=360)
         threading.Thread(target=check_queue_background, args=(vk, peer_id, user_id, wait_time), daemon=True).start()
     else:
         row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
@@ -289,14 +255,13 @@ def process_message(vk, event):
         user_id = msg['from_id']
         msg_id = msg['id']
         text = msg.get('text', '').strip()
-        
-        is_admin = check_is_admin(user_id)
 
         if not text: return
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
-        if is_admin:
+        # --- АДМИНКА ---
+        if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
                 if not rows: send_msg(vk, peer_id, "Очередь пуста.")
@@ -308,8 +273,10 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, q_text)
                 return
 
+        # --- ПОИСК ССЫЛКИ ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
+            # Проверяем, не завис ли пользователь в процессе
             row = db_exec("SELECT 1 FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
             if row:
                 send_msg(vk, peer_id, "⏳ Вы уже в процессе добавления ссылки. Подождите.", delete_after=30)
