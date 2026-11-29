@@ -160,19 +160,15 @@ def check_vip_background(vk, peer_id, user_id, wait_time=90):
         api_error = False
         
         for v_owner, v_item in vips:
-            is_liked = None
-            for attempt in range(3):
-                is_liked = check_like(user_id, 'post', v_owner, v_item)
-                if is_liked is not None:
-                    break
-                time.sleep(60) # Твоя задержка в 60 секунд
-
+            is_liked = check_like(user_id, 'post', v_owner, v_item)
+            
             if is_liked is None:
                 api_error = True
                 break
             if is_liked is False:
                 failed_vips.append(f"vk.com/wall{v_owner}_{v_item}")
-            time.sleep(0.3)
+            
+            time.sleep(0.4) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -211,7 +207,7 @@ def check_queue_background(vk, peer_id, user_id, wait_time=90):
             elif res is None:
                 api_error = True
                 break 
-            time.sleep(0.5) 
+            time.sleep(0.4) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -292,6 +288,7 @@ def process_message(vk, event):
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
+        # --- АДМИНКА ---
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
@@ -311,8 +308,14 @@ def process_message(vk, event):
                     return
                 v_owner, v_item = int(m.group(2)), int(m.group(3))
                 vip_link = text.split(maxsplit=1)[1].strip()
-                db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
                 
+                # ПРОВЕРКА НА ДУБЛИКАТ В VIP
+                exists = db_exec("SELECT 1 FROM vip_links WHERE owner_id = ? AND item_id = ?", (v_owner, v_item), fetch=True)
+                if exists:
+                    send_msg(vk, peer_id, "⚠️ Этот VIP-пост уже добавлен в базу!")
+                    return
+
+                db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
                 count = db_exec("SELECT COUNT(*) FROM vip_links", fetch=True)[0][0]
                 send_msg(vk, peer_id, f"✅ VIP-пост добавлен!\nВсего VIP-постов в базе: {count}")
                 return
@@ -322,13 +325,27 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, "🧹 Список VIP-постов очищен!")
                 return
 
+        # --- ПОИСК ССЫЛКИ (ДЛЯ ЮЗЕРОВ) ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
             if user_id in _VERIFY_IN_PROGRESS:
                 send_msg(vk, peer_id, "⏳ Вы уже в процессе добавления ссылки. Подождите.", delete_after=30)
                 return
-                
+            
             owner_id, item_id = int(m.group(2)), int(m.group(3))
+            
+            # ПРОВЕРКА НА ДУБЛИКАТ В ОЧЕРЕДИ
+            in_queue = db_exec("SELECT 1 FROM queue WHERE owner_id = ? AND item_id = ?", (owner_id, item_id), fetch=True)
+            if in_queue:
+                send_msg(vk, peer_id, "⚠️ Эта ссылка уже находится в очереди!", delete_after=60)
+                return
+                
+            # ПРОВЕРКА НА СОВПАДЕНИЕ С VIP
+            in_vip = db_exec("SELECT 1 FROM vip_links WHERE owner_id = ? AND item_id = ?", (owner_id, item_id), fetch=True)
+            if in_vip:
+                send_msg(vk, peer_id, "⚠️ Эта ссылка уже есть в списке VIP-постов! Выберите другую.", delete_after=60)
+                return
+
             start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
             return
 
