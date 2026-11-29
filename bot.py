@@ -151,7 +151,7 @@ def check_vip_background(vk, peer_id, user_id, wait_time=120):
             if is_liked is False:
                 failed_vips.append(f"vk.com/wall{v_owner}_{v_item}")
             
-            time.sleep(2.0) # Безопасная пауза 2 секунды
+            time.sleep(2.0) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -190,7 +190,7 @@ def check_queue_background(vk, peer_id, user_id, wait_time=120):
             elif res is None:
                 api_error = True
                 break 
-            time.sleep(2.0) # Безопасная пауза 2 секунды
+            time.sleep(2.0) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -285,14 +285,20 @@ def process_message(vk, event):
                 v_owner, v_item = int(m.group(2)), int(m.group(3))
                 vip_link = text.split(maxsplit=1)[1].strip()
                 
+                # Проверка на дубликат
                 exists = db_exec("SELECT 1 FROM vip_links WHERE owner_id = ? AND item_id = ?", (v_owner, v_item), fetch=True)
                 if exists:
                     send_msg(vk, peer_id, "⚠️ Этот VIP-пост уже добавлен в базу!")
                     return
+                
+                # Проверка на лимит (10 штук)
+                count = db_exec("SELECT COUNT(*) FROM vip_links", fetch=True)[0][0]
+                if count >= 10:
+                    send_msg(vk, peer_id, "⚠️ Достигнут лимит в 10 VIP-постов! Удалите лишние командой /delvip.")
+                    return
 
                 db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
-                count = db_exec("SELECT COUNT(*) FROM vip_links", fetch=True)[0][0]
-                send_msg(vk, peer_id, f"✅ VIP-пост добавлен!\nВсего VIP-постов в базе: {count}")
+                send_msg(vk, peer_id, f"✅ VIP-пост добавлен!\nВсего VIP-постов в базе: {count + 1}/10")
                 return
                 
             if text.lower() == '/clearvip':
