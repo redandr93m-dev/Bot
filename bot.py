@@ -70,7 +70,7 @@ def init_db():
     db_exec('CREATE TABLE IF NOT EXISTS queue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER)')
     db_exec('CREATE TABLE IF NOT EXISTS vip_links (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER, expires_at INTEGER DEFAULT 0)')
     db_exec('CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)')
-    db_exec('CREATE TABLE IF NOT EXISTS bans (user_id INTEGER PRIMARY KEY)') # Таблица для банов
+    db_exec('CREATE TABLE IF NOT EXISTS bans (user_id INTEGER PRIMARY KEY)')
     print("=== БАЗА ДАННЫХ ИНИЦИАЛИЗИРОВАНА ===", flush=True)
 
 init_db()
@@ -88,7 +88,6 @@ def check_is_banned(user_id):
     return bool(row)
 
 def get_keyboard(is_admin=False):
-    # Если это админ, первая кнопка - Админка, иначе - Наши чаты
     buttons = [
         [{"action": {"type": "text", "label": "💬 Наши чаты"}, "color": "primary"}],
         [{"action": {"type": "text", "label": "💎 Заказать VIP"}, "color": "positive"}],
@@ -181,13 +180,10 @@ def process_message(vk, event):
             return
 
         is_chat = peer_id > 2000000000
-        
-        # ВАЖНО: В чатах мы не отправляем обычную клавиатуру, только в личке
         kb_user = None if is_chat else get_keyboard(is_admin)
 
         # --- КОНСОЛЬ АДМИНА ---
         if is_admin:
-            # Кнопка "Панель админа" или команда /admin
             if text.lower() in ['/admin', '👑 панель админа', 'админка']:
                 admin_text = (
                     "👑 **Панель администратора**\n\n"
@@ -244,7 +240,6 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, f"✅ VIP добавлен: wall{v_owner}_{v_item}", kb_user)
                 return
 
-            # --- УПРАВЛЕНИЕ АДМИНАМИ ---
             elif text.lower() == '/admins':
                 rows = db_exec("SELECT user_id FROM admins", fetch=True)
                 admin_list = f"Главный: id{ADMIN_ID}\n"
@@ -269,7 +264,6 @@ def process_message(vk, event):
                 except: send_msg(vk, peer_id, "Ошибка. Формат: /del_admin 123456", kb_user)
                 return
 
-            # --- УПРАВЛЕНИЕ БАНАМИ ---
             elif text.lower().startswith('/ban '):
                 try:
                     ban_id = int(text.split()[1])
@@ -332,6 +326,11 @@ def process_message(vk, event):
 
             db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", (user_id, text, typ, owner_id, item_id))
             send_msg(vk, peer_id, "✅ Ссылка успешно добавлена в очередь!", kb_user)
+            return
+
+        # --- ЕСЛИ ПРИСЛАЛИ ССЫЛКУ НА ПРОФИЛЬ / СООБЩЕСТВО (НЕ ПОСТ) ---
+        if 'vk.com/' in text or 'vk.ru/' in text:
+            send_msg(vk, peer_id, "❌ Нужна ссылка на конкретный пост (например, vk.com/wall-123_456), а не на профиль.", kb_user)
             return
 
         # Если бот не понял команду (и это не админ)
