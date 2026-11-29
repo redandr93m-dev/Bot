@@ -15,7 +15,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# Сюда бот сам будет записывать последний добавленный VIP-пост
+# Ссылка по умолчанию, если VIP еще не добавляли
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
@@ -51,7 +51,7 @@ WELCOME_TEXT = """🚨 В беседе работает Бот, он контр�
 DB_LOCK = threading.Lock()
 _PHOTO_CACHE = None
 _USER_NAME_CACHE = {}
-_STEP1_MSG_IDS = {} # Запоминаем ID сообщений первого шага для удаления
+_STEP1_MSG_IDS = {} 
 
 def db_exec(query, params=(), fetch=False):
     with DB_LOCK:
@@ -179,7 +179,6 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
     db_exec("INSERT INTO verify_temp (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, link_text, owner_id, item_id))
 
-    # Получаем актуальный VIP-пост (последний добавленный)
     vip_row = db_exec("SELECT link FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
     current_vip = vip_row[0][0] if vip_row else VIP_POST_LINK
 
@@ -190,13 +189,11 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
         f"После выполнения нажмите кнопку ниже."
     )
     
-    # Отправляем 1 шаг и удаляем через 6 минут
     msg_id_step1 = send_msg(vk, peer_id, task_text, get_inline_keyboard("step1"), delete_after=360)
     if msg_id_step1:
         _STEP1_MSG_IDS[user_id] = msg_id_step1
 
 def start_step2(vk, peer_id, user_id, event_id):
-    # Удаляем кнопку первого шага
     if user_id in _STEP1_MSG_IDS:
         try: vk.messages.delete(message_ids=_STEP1_MSG_IDS[user_id], delete_for_all=True)
         except: pass
@@ -253,12 +250,15 @@ def process_message(vk, event):
             
             # Команда добавления VIP
             if text.lower().startswith('/addvip '):
-                m = re.search(r'wall(-?\d+)_(\d+)', text)
+                # Теперь ищем wall, video или clip
+                m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
                 if not m:
                     send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`", kb_user)
                     return
-                v_owner, v_item = int(m.group(1)), int(m.group(2))
+                
+                v_owner, v_item = int(m.group(2)), int(m.group(3))
                 vip_link = text.split(maxsplit=1)[1].strip()
+                
                 db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
                 send_msg(vk, peer_id, f"✅ VIP-пост успешно обновлен!\nТеперь бот выдает его пользователям.", kb_user)
                 return
@@ -276,7 +276,6 @@ def process_message(vk, event):
             if count_user > 0:
                 send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
 
-            # Запускаем 1 шаг
             start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
             return
 
@@ -298,7 +297,7 @@ def process_message(vk, event):
 
 
 # =====================================================================
-# ОБРАБОТКА НАЖАТИЙ НА INLINE-КНОПКИ (ЛОГИКА 3 ШАГОВ)
+# ОБРАБОТКА НАЖАТИЙ НА INLINE-КНОПКИ
 # =====================================================================
 def process_message_event(vk, event):
     try:
@@ -315,11 +314,9 @@ def process_message_event(vk, event):
         cmd = payload.get('cmd')
 
         if cmd == 'step1_done':
-            # Пользователь нажал кнопку на 1 шаге. Отправляем 2 шаг.
             start_step2(vk, peer_id, user_id, event_id)
 
         elif cmd == 'step2_done':
-            # Пользователь нажал кнопку на 2 шаге. Добавляем в очередь и пишем успех.
             row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
             if row:
                 link, owner_id, item_id = row[0]
