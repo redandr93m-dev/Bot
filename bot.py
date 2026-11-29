@@ -17,7 +17,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# ВСТАВЛЕННЫЙ ТОКЕН (ПОСЛЕ ТЕСТА СМЕНИТЬ ПАРОЛЬ!)
+# ВСТАВЛЕННЫЙ ТОКЕН
 USER_TOKEN = 'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzfBOZqBaylWiVbAPYzQPP-RoR93GDjbZQeL6PSBwzChjTu7T39P_WJZrMi882TeFg60zY9_3Okv5XaF4QQSE_J4SJNJci3HYSyE5942x8Gc8zQoRRVxOSsbyy3rZrWB1U8CpC63EEQBdDgzpCgfKETptrltw'
 
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
@@ -57,7 +57,6 @@ init_db()
 # ПРОВЕРКА ЛАЙКОВ (API VK)
 # =====================================================================
 def check_like(user_id, obj_type, owner_id, item_id):
-    """Возвращает True, если лайк есть, False если нет, и None при ошибке"""
     if not USER_TOKEN: return None 
     
     url = 'https://api.vk.com/method/likes.isLiked'
@@ -223,6 +222,56 @@ def process_message(vk, event):
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
+        # --- ОБРАБОТКА ТЕКСТА КНОПОК (СПАСЕНИЕ ОТ ЗАВИСАНИЯ) ---
+        if '✅ я выполнил vip' in text.lower():
+            # Имитируем нажатие кнопки step1_done
+            vip_row = db_exec("SELECT owner_id, item_id FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
+            if vip_row and USER_TOKEN:
+                v_owner, v_item = vip_row[0]
+                is_liked = check_like(user_id, 'post', v_owner, v_item)
+                
+                if is_liked is False:
+                    send_msg(vk, peer_id, "❌ Вы не поставили лайк на VIP-пост!", delete_after=60)
+                    return
+                elif is_liked is None:
+                    send_msg(vk, peer_id, "⚠️ Ошибка проверки лайка. Попробуйте позже.", delete_after=60)
+                    return
+            
+            start_step2(vk, peer_id, user_id)
+            return
+
+        if '✅ я выполнил очередь' in text.lower():
+            queue_items = db_exec("SELECT owner_id, item_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
+            
+            if queue_items and USER_TOKEN:
+                send_msg(vk, peer_id, "⏳ Проверяю лайки в очереди...")
+                failed_links = []
+                
+                for q_owner, q_item in queue_items:
+                    res = check_like(user_id, 'post', q_owner, q_item)
+                    if res is False:
+                        failed_links.append(f"vk.com/wall{q_owner}_{q_item}")
+                    elif res is None:
+                        send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
+                        return
+                    
+                    time.sleep(0.2)
+
+                if failed_links:
+                    links_text = "\n".join(failed_links)
+                    send_msg(vk, peer_id, f"❌ Вы пропустили лайки на эти посты:\n{links_text}\n\nПоставьте лайки и нажмите кнопку снова.", delete_after=120)
+                    return
+
+            row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
+            if row:
+                link, owner_id, item_id = row[0]
+                db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+                add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
+            else:
+                send_msg(vk, peer_id, "⚠️ Сессия истекла. Отправьте ссылку заново.", delete_after=60)
+            return
+
+        # --- АДМИНКА ---
         if is_admin:
             if text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
