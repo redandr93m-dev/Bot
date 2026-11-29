@@ -15,41 +15,15 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# Ссылка по умолчанию, если VIP еще не добавляли
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 ADMIN_LINK = "https://vk.ru/id1120837312"
 
-CHAT_LINKS = {
-    'repost':    'https://vk.me/join/evWhAZ9AdOeigGaos2k8fA3AztQDN2GOmH0=',
-    'like':      'https://vk.me/join/UW35v3jCs6dasYzmlrFa_GEdose/J1husB8=',
-    'comment':   'https://vk.me/join/sVMYfpIqBtVw93yOPcNI5gGryRGonXBELAs=',
-    'subscribe': 'https://vk.me/join/DkSp0OI6bsELNmstK_UBibN10KGmbGrSaio=',
-}
-
-RULES_TEXTS = {
-    'repost': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐏𝐄𝝥𝐎𝐂𝐓-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно репостим посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим репостнуть обязательные VIP─посты.\n\nОт количества репостов Ваших постов зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-    'like': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐋𝐀𝐘𝐊-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно лайкаем посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим поставить лайк на обязательные VIP─посты.\n\nОт количества лайков на Ваших постах зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-    'comment': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐂𝐎𝐌𝐌𝐄𝐍𝐓-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно комментируем посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим прокомментировать обязательные VIP─посты.\n\nОт количества комментариев под Вашими постами зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-    'subscribe': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐒𝐔𝐁𝐒𝐂𝐑𝐈𝐁𝐄-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно подписываемся на сообщества друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим подписаться на обязательные VIP─сообщества.\n\nОт количества подписчиков Вашего сообщества зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
-}
-
-WELCOME_TEXT = """🚨 В беседе работает Бот, он контролирует все процессы.
-
-⬇️ У нас можно заказать ⬇️
-
-🇷🇺 Продвижение страницы/сообщества.
-👥 Друзей на вашу страницу.
-🟨 Чат под ключ, как у нас.
-
-💬 По всем вопросам: https://vk.com/id1120837312"""
-
 # =====================================================================
 # БАЗА ДАННЫХ И КЕШ
 # =====================================================================
 DB_LOCK = threading.Lock()
-_PHOTO_CACHE = None
 _USER_NAME_CACHE = {}
 _STEP1_MSG_IDS = {} 
 
@@ -87,20 +61,9 @@ def check_is_banned(user_id):
     row = db_exec("SELECT 1 FROM bans WHERE user_id = ?", (user_id,), fetch=True)
     return bool(row)
 
-def get_keyboard(is_admin=False):
-    buttons = [
-        [{"action": {"type": "text", "label": "💬 Наши чаты"}, "color": "primary"}],
-        [{"action": {"type": "text", "label": "💎 Заказать VIP"}, "color": "positive"}],
-        [{"action": {"type": "text", "label": "📜 Правила чата"}, "color": "secondary"}]
-    ]
-    if is_admin:
-        buttons.insert(0, [{"action": {"type": "text", "label": "👑 Панель админа"}, "color": "negative"}])
-    return json.dumps({"one_time": False, "buttons": buttons}, ensure_ascii=False)
-
 def get_user_name(vk, user_id):
     global _USER_NAME_CACHE
-    if user_id in _USER_NAME_CACHE:
-        return _USER_NAME_CACHE[user_id]
+    if user_id in _USER_NAME_CACHE: return _USER_NAME_CACHE[user_id]
     try:
         res = vk.users.get(user_ids=user_id)
         if res and len(res) > 0:
@@ -133,15 +96,8 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, delete_after=Non
     except Exception as e:
         print(f"Ошибка отправки: {e}", flush=True)
 
-def get_inline_keyboard(action_type="chats"):
-    if action_type == "chats":
-        buttons = [
-            [{"action": {"type": "open_link", "link": CHAT_LINKS['repost'],    "label": "Репосты 15/5"}}],
-            [{"action": {"type": "open_link", "link": CHAT_LINKS['like'],      "label": "Лайки 15/5"}}],
-            [{"action": {"type": "open_link", "link": CHAT_LINKS['comment'],   "label": "Комментарии 15/5"}}],
-            [{"action": {"type": "open_link", "link": CHAT_LINKS['subscribe'], "label": "Подписки 15/5"}}]
-        ]
-    elif action_type == "step1":
+def get_inline_keyboard(action_type="step1"):
+    if action_type == "step1":
         buttons = [
             [{"action": {"type": "text", "label": "✅ Я выполнил VIP", "payload": json.dumps({"cmd": "step1_done"})}}]
         ]
@@ -150,24 +106,6 @@ def get_inline_keyboard(action_type="chats"):
             [{"action": {"type": "text", "label": "✅ Я выполнил Очередь", "payload": json.dumps({"cmd": "step2_done"})}}]
         ]
     return json.dumps({"inline": True, "buttons": buttons}, ensure_ascii=False)
-
-def get_photo_attachment(vk):
-    global _PHOTO_CACHE
-    if _PHOTO_CACHE is not None: return _PHOTO_CACHE
-    try:
-        res = vk.wall.getById(posts=f"-243802986_1")
-        if res and 'items' in res:
-            post = res['items'][0]
-            if 'attachments' in post:
-                for att in post['attachments']:
-                    if att['type'] == 'photo':
-                        photo = att['photo']
-                        attach_str = f"photo{photo['owner_id']}_{photo['id']}"
-                        if 'access_key' in photo: attach_str += f"_{photo['access_key']}"
-                        _PHOTO_CACHE = attach_str
-                        return attach_str
-    except: pass
-    return None
 
 # =====================================================================
 # ЛОГИКА ПРОВЕРКИ (3 ШАГА)
@@ -221,7 +159,6 @@ def start_step2(vk, peer_id, user_id, event_id):
 # ОБРАБОТКА СООБЩЕНИЙ
 # =====================================================================
 def process_message(vk, event):
-    global VIP_POST_LINK
     try:
         msg = event.obj.message
         peer_id = msg['peer_id']
@@ -238,29 +175,46 @@ def process_message(vk, event):
 
         if is_banned and not is_admin: return
 
-        is_chat = peer_id > 2000000000
-        kb_user = None if is_chat else get_keyboard(is_admin)
-
         # --- АДМИНКА ---
         if is_admin:
             if text.lower() in ['/admin', '👑 панель админа', 'админка']:
-                admin_text = "👑 **Панель администратора**\n\n`/clear` `/queue` `/del ID`\n`/add_admin ID` `/del_admin ID`\n`/ban ID` `/unban ID`\n`/addvip ССЫЛКА`"
-                send_msg(vk, peer_id, admin_text, kb_user)
+                admin_text = "👑 **Панель администратора**\n\n`/clear` `/queue` `/del ID`\n`/addvip ССЫЛКА`"
+                send_msg(vk, peer_id, admin_text)
                 return
             
-            # Команда добавления VIP
             if text.lower().startswith('/addvip '):
-                # Теперь ищем wall, video или clip
                 m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
                 if not m:
-                    send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`", kb_user)
+                    send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`")
                     return
-                
                 v_owner, v_item = int(m.group(2)), int(m.group(3))
                 vip_link = text.split(maxsplit=1)[1].strip()
-                
                 db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
-                send_msg(vk, peer_id, f"✅ VIP-пост успешно обновлен!\nТеперь бот выдает его пользователям.", kb_user)
+                send_msg(vk, peer_id, f"✅ VIP-пост обновлен!")
+                return
+            
+            if text.lower() == '/queue':
+                rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
+                if not rows: send_msg(vk, peer_id, "Очередь пуста.")
+                else:
+                    q_text = "📋 **Последние 15 ссылок:**\n\n"
+                    for r in rows:
+                        user_name = get_user_name(vk, r[1])
+                        q_text += f"ID {r[0]} | {user_name}: {r[2]}\n"
+                    send_msg(vk, peer_id, q_text)
+                return
+                
+            if text.lower() == '/clear':
+                db_exec("DELETE FROM queue")
+                send_msg(vk, peer_id, "🧹 Очередь очищена!")
+                return
+                
+            if text.lower().startswith('/del '):
+                try:
+                    q_id = int(text.split()[1])
+                    db_exec("DELETE FROM queue WHERE id = ?", (q_id,))
+                    send_msg(vk, peer_id, f"🗑️ Ссылка {q_id} удалена!")
+                except: send_msg(vk, peer_id, "Формат: /del 1")
                 return
 
         # --- ПОИСК ССЫЛКИ НА ПОСТ / ВИДЕО / КЛИП ---
@@ -268,13 +222,14 @@ def process_message(vk, event):
         if m:
             owner_id, item_id = int(m.group(2)), int(m.group(3))
             
+            # ЗАГЛУШКА: Лимит на одного человека отключен (для теста)
+            # count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
+            # if count_user > 0:
+            #     send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
+
             count_queue = db_exec("SELECT COUNT(*) FROM queue", fetch=True)[0][0]
             if count_queue >= 15:
                 send_msg(vk, peer_id, "❌ Очередь переполнена (макс 15).", delete_after=60); return
-                
-            count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
-            if count_user > 0:
-                send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
 
             start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
             return
@@ -283,18 +238,14 @@ def process_message(vk, event):
         if 'vk.com/' in text or 'vk.ru/' in text:
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
             except: pass
-            send_msg(vk, peer_id, "❌ Нужна ссылка на конкретный пост, видео или клип (например, vk.com/wall-123_456), а не на профиль.", delete_after=60)
+            send_msg(vk, peer_id, "❌ Нужна ссылка на конкретный пост, видео или клип.", delete_after=60)
             return
 
-        # --- ОСТАЛЬНЫЕ КОМАНДЫ ---
-        if text.lower() in ['/start', 'привет']:
-            send_msg(vk, peer_id, WELCOME_TEXT, kb_user, get_photo_attachment(vk))
-            send_msg(vk, peer_id, "👇 Меню чатов:", get_inline_keyboard("chats"), delete_after=120)
-            return
+        # ОСТАЛЬНЫЕ КОМАНДЫ (ЧАТЫ И ПРИВЕТСТВИЯ) ОТКЛЮЧЕНЫ ДЛЯ ТЕСТА
+        # if text.lower() in ['/start', 'привет']: ...
 
     except Exception as e:
         print(f"ОШИБКА ПРИ ОБРАБОТКЕ: {e}", flush=True)
-
 
 # =====================================================================
 # ОБРАБОТКА НАЖАТИЙ НА INLINE-КНОПКИ
@@ -307,13 +258,13 @@ def process_message_event(vk, event):
         event_id = obj.event_id
         payload = json.loads(obj.payload)
 
-        try:
-            vk.messages.sendMessageEventAnswer(event_id=event_id, user_id=user_id, peer_id=peer_id)
+        try: vk.messages.sendMessageEventAnswer(event_id=event_id, user_id=user_id, peer_id=peer_id)
         except: pass
 
         cmd = payload.get('cmd')
 
         if cmd == 'step1_done':
+            # Сразу отправляем шаг 2
             start_step2(vk, peer_id, user_id, event_id)
 
         elif cmd == 'step2_done':
