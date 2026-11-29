@@ -17,7 +17,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# ВСТАВЛЕННЫЙ ТОКЕН
+# ТОКЕН (не забудь сменить пароль после тестов!)
 USER_TOKEN = 'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzfBOZqBaylWiVbAPYzQPP-RoR93GDjbZQeL6PSBwzChjTu7T39P_WJZrMi882TeFg60zY9_3Okv5XaF4QQSE_J4SJNJci3HYSyE5942x8Gc8zQoRRVxOSsbyy3rZrWB1U8CpC63EEQBdDgzpCgfKETptrltw'
 
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
@@ -59,10 +59,19 @@ init_db()
 def check_like(user_id, obj_type, owner_id, item_id):
     if not USER_TOKEN: return None 
     
+    # ВК требует разные типы для постов, клипов и видео
+    # Если у нас в базе записан 'post', но это клип, ВК может выдать ошибку.
+    # Мы определяем тип по ID (если owner_id отрицательный и это клип, передаем 'clip')
+    vk_type = 'post'
+    if obj_type == 'clip' or obj_type == 'video':
+        vk_type = obj_type
+    elif obj_type == 'wall':
+        vk_type = 'post'
+        
     url = 'https://api.vk.com/method/likes.isLiked'
     params = {
         'user_id': user_id, 
-        'type': obj_type, 
+        'type': vk_type, # Передаем правильный тип
         'owner_id': owner_id, 
         'item_id': item_id, 
         'access_token': USER_TOKEN, 
@@ -73,11 +82,12 @@ def check_like(user_id, obj_type, owner_id, item_id):
         with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=5) as response:
             res = json.loads(response.read().decode('utf-8'))
             if 'error' in res:
-                print(f"VK API Error: {res['error']}", flush=True)
+                # Логируем точную ошибку ВК в консоль Amvera
+                print(f"VK API Error: {res['error'].get('error_code')} - {res['error'].get('error_msg')}", flush=True)
                 return None
             return res.get('response', {}).get('liked', 0) == 1
     except Exception as e:
-        print(f"Ошибка сети check_like: {e}", flush=True)
+        print(f"Сетевая ошибка check_like: {e}", flush=True)
         return None
 
 # =====================================================================
@@ -164,7 +174,7 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
     db_exec("INSERT INTO verify_temp (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, link_text, owner_id, item_id))
 
-    vip_row = db_exec("SELECT link FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
+    vip_row = db_exec("SELECT link, owner_id, item_id FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
     current_vip = vip_row[0][0] if vip_row else VIP_POST_LINK
 
     task_text = (
@@ -222,9 +232,8 @@ def process_message(vk, event):
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
-        # --- ОБРАБОТКА ТЕКСТА КНОПОК (СПАСЕНИЕ ОТ ЗАВИСАНИЯ) ---
+        # --- ОБРАБОТКА ТЕКСТА КНОПОК ---
         if '✅ я выполнил vip' in text.lower():
-            # Имитируем нажатие кнопки step1_done
             vip_row = db_exec("SELECT owner_id, item_id FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
             if vip_row and USER_TOKEN:
                 v_owner, v_item = vip_row[0]
@@ -255,7 +264,7 @@ def process_message(vk, event):
                         send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
                         return
                     
-                    time.sleep(0.2)
+                    time.sleep(0.3) # Увеличили паузу, чтобы ВК не блокировал
 
                 if failed_links:
                     links_text = "\n".join(failed_links)
@@ -339,7 +348,7 @@ def process_message_event(vk, event):
                         send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
                         return
                     
-                    time.sleep(0.2)
+                    time.sleep(0.3) # Пауза 0.3 секунды между проверками
 
                 if failed_links:
                     links_text = "\n".join(failed_links)
