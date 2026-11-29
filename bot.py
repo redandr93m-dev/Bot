@@ -77,11 +77,10 @@ def get_keyboard(is_admin=False):
         [{"action": {"type": "text", "label": "📜 Правила чата"}, "color": "secondary"}]
     ]
     if is_admin:
-        buttons.append([{"action": {"type": "text", "label": "👑 Админка"}, "color": "negative"}])
+        buttons.append([{"action": {"type": "text", "label": "👑 Консоль админа"}, "color": "negative"}])
     return json.dumps({"one_time": False, "buttons": buttons}, ensure_ascii=False)
 
 def get_inline_keyboard(action_type="chats"):
-    """Кнопки под сообщением (работают в беседах)"""
     if action_type == "chats":
         buttons = [
             [{"action": {"type": "open_link", "link": CHAT_LINKS['repost'],    "label": "Репосты 15/5"}}],
@@ -89,9 +88,10 @@ def get_inline_keyboard(action_type="chats"):
             [{"action": {"type": "open_link", "link": CHAT_LINKS['comment'],   "label": "Комментарии 15/5"}}],
             [{"action": {"type": "open_link", "link": CHAT_LINKS['subscribe'], "label": "Подписки 15/5"}}]
         ]
-    else: # rules
+    elif action_type == "admin":
         buttons = [
-            [{"action": {"type": "text", "label": "📜 Показать правила", "payload": json.dumps({"cmd": "rules"})}}]
+            [{"action": {"type": "text", "label": "Очистить очередь", "payload": json.dumps({"cmd": "clear_queue"})}}],
+            [{"action": {"type": "open_link", "link": ADMIN_LINK, "label": "Связь с админом"}}]
         ]
     return json.dumps({"inline": True, "buttons": buttons}, ensure_ascii=False)
 
@@ -125,7 +125,6 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None):
         print(f"Ошибка отправки сообщения: {e}", flush=True)
 
 def get_chat_type(vk, peer_id):
-    """Без кэша, запрашивает название напрямую"""
     try:
         res = vk.messages.getConversationsById(peer_ids=peer_id)
         if res and 'items' in res:
@@ -140,38 +139,7 @@ def get_chat_type(vk, peer_id):
     return None
 
 # =====================================================================
-# ОБРАБОТКА ВХОДА В ЧАТ
-# =====================================================================
-def process_join_event(vk, event):
-    try:
-        obj = event.obj
-        peer_id = obj.peer_id
-        action = obj.action
-        
-        if action.type == 'chat_invite_user':
-            user_id = action.member_id
-            if user_id < 0: return # Бот сам себя добавил, игнорируем
-                
-            chat_type = get_chat_type(vk, peer_id)
-            
-            greetings = {
-                'repost': "👋 Добро пожаловать в 𝐏𝐄𝥥𝐎𝐂𝐓-Ч𝐀𝐓!\n\nЗдесь мы взаимно репостим посты.",
-                'like': "👋 Добро пожаловать в 𝐋𝐀𝐘𝐊-Ч𝐀𝐓!\n\nЗдесь мы взаимно лайкаем посты.",
-                'comment': "👋 Добро пожаловать в 𝐂𝐎𝐌𝐌𝐄𝐍𝐓-Ч𝐀𝐓!\n\nЗдесь мы взаимно комментируем посты.",
-                'subscribe': "👋 Добро пожаловать в 𝐒𝐔𝐁𝐒𝐂𝐑𝐈𝐁𝐄-Ч𝐀𝐓!\n\nЗдесь мы взаимно подписываемся."
-            }
-            
-            greet_text = greetings.get(chat_type, "👋 Добро пожаловать в чат!")
-            
-            send_msg(vk, peer_id, greet_text)
-            time.sleep(0.3)
-            send_msg(vk, peer_id, "👇 Полезные ссылки:", get_inline_keyboard("chats"))
-            
-    except Exception as e:
-        print(f"Ошибка обработки входа в чат: {e}", flush=True)
-
-# =====================================================================
-# ОБРАБОТКА СООБЩЕНИЙ
+# ОБРАБОТКА СОБЫТИЙ
 # =====================================================================
 def process_message(vk, event):
     try:
@@ -183,35 +151,79 @@ def process_message(vk, event):
 
         if not text: return
 
+        # Очистка от упоминаний
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
         is_chat = peer_id > 2000000000
-        
-        # В чатах используем ТОЛЬКО inline-кнопки
         kb_user = None if is_chat else get_keyboard(is_admin)
-        kb_admin = None if is_chat else get_keyboard(True)
 
+        # --- КОНСОЛЬ АДМИНА ---
+        if is_admin:
+            if text.lower() in ['/admin', '👑 консоль админа', 'админка']:
+                admin_text = (
+                    "👑 **Консоль администратора**\n\n"
+                    "Доступные команды:\n"
+                    "`/clear` — Очистить очередь\n"
+                    "`/del 1` — Удалить ссылку по номеру\n"
+                    "`/vip ссылка` — Добавить обязательный пост\n"
+                    "`/queue` — Посмотреть очередь\n"
+                    "`/admins` — Список админов"
+                )
+                # В чатах отправляем inline-кнопки, в личке - обычные
+                if is_chat:
+                    send_msg(vk, peer_id, admin_text)
+                    send_msg(vk, peer_id, "Действия:", get_inline_keyboard("admin"))
+                else:
+                    send_msg(vk, peer_id, admin_text, get_keyboard(True))
+                return
+
+            elif text.lower() == '/clear':
+                db_exec("DELETE FROM queue")
+                send_msg(vk, peer_id, "🧹 Очередь очищена!", None if is_chat else get_keyboard(True)); return
+                
+            elif text.lower() == '/queue':
+                rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 10", fetch=True)
+                if not rows:
+                    send_msg(vk, peer_id, "Очередь пуста.", None if is_chat else get_keyboard(True))
+                else:
+                    q_text = "📋 **Последние 10 ссылок:**\n\n"
+                    for r in rows:
+                        q_text += f"ID {r[0]} | от id{r[1]}: {r[2][:30]}...\n"
+                    send_msg(vk, peer_id, q_text, None if is_chat else get_keyboard(True))
+                return
+
+            elif text.lower().startswith('/del '):
+                try:
+                    q_id = int(text.split()[1])
+                    db_exec("DELETE FROM queue WHERE id = ?", (q_id,))
+                    send_msg(vk, peer_id, f"🗑️ Ссылка {q_id} удалена!", None if is_chat else get_keyboard(True))
+                except: 
+                    send_msg(vk, peer_id, "Ошибка. Формат: /del 1", None if is_chat else get_keyboard(True))
+                return
+
+            elif text.lower().startswith('/vip '):
+                m = re.search(r'wall(-?\d+)_(\d+)', text)
+                if not m:
+                    send_msg(vk, peer_id, "Ошибка. Формат: /vip https://vk.com/wall-123_456", None if is_chat else get_keyboard(True)); return
+                v_owner, v_item = int(m.group(1)), int(m.group(2))
+                db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (text.split(maxsplit=1)[1], v_owner, v_item))
+                send_msg(vk, peer_id, f"✅ VIP добавлен: wall{v_owner}_{v_item}", None if is_chat else get_keyboard(True))
+                return
+
+        # --- ПОЛЬЗОВАТЕЛЬСКИЕ КОМАНДЫ ---
         if text.lower() in ['/start', 'начать', 'привет']:
             help_text = "🪷 **Привет!**\n\nОтправьте боту ссылку на пост ВК, чтобы добавить её в очередь."
             photo = get_photo_attachment(vk)
-            
             send_msg(vk, peer_id, help_text, kb_user, photo)
             time.sleep(0.3)
-            
-            if is_chat:
-                send_msg(vk, peer_id, "👇 Меню чатов:", get_inline_keyboard("chats"))
-            else:
-                send_msg(vk, peer_id, "👇 Наши чаты:", get_inline_keyboard("chats"))
+            send_msg(vk, peer_id, "👇 Меню чатов:", get_inline_keyboard("chats"))
             return
         
         elif text.lower() in ['💬 наши чаты', 'чаты']:
-            if is_chat:
-                send_msg(vk, peer_id, "👇 Меню чатов:", get_inline_keyboard("chats"))
-            else:
-                send_msg(vk, peer_id, "👇 Нажмите на кнопку ниже:", kb_user)
-                time.sleep(0.3)
-                send_msg(vk, peer_id, "Наши чаты:", get_inline_keyboard("chats"))
+            send_msg(vk, peer_id, "👇 Нажмите на кнопку ниже:", kb_user)
+            time.sleep(0.3)
+            send_msg(vk, peer_id, "Наши чаты:", get_inline_keyboard("chats"))
             return
 
         elif text.lower() in ['💎 заказать vip', 'заказать vip']:
@@ -220,17 +232,15 @@ def process_message(vk, event):
 
         elif text.lower() in ['📜 правила чата', 'правила чата']:
             if not is_chat:
-                # В личке все правила
                 for key in ('repost', 'like', 'comment', 'subscribe'):
                     send_msg(vk, peer_id, RULES_TEXTS[key], kb_user)
                     time.sleep(0.3)
             else:
-                # В чате - только нужное
                 chat_type = get_chat_type(vk, peer_id)
                 if chat_type:
-                    send_msg(vk, peer_id, RULES_TEXTS[chat_type], None)
+                    send_msg(vk, peer_id, RULES_TEXTS[chat_type])
                 else:
-                    send_msg(vk, peer_id, "Не удалось определить тип этого чата.", None)
+                    send_msg(vk, peer_id, "Не удалось определить тип этого чата.")
             return
 
         # --- ДОБАВЛЕНИЕ ССЫЛКИ ---
@@ -250,7 +260,7 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "✅ Ссылка успешно добавлена в очередь!", kb_user)
             return
 
-        send_msg(vk, peer_id, "Хаген вас не понял. Используйте кнопки внизу экрана или напишите /start.", kb_user)
+        send_msg(vk, peer_id, "Хаген вас не понял. Напишите /start.", kb_user)
 
     except Exception as e:
         print(f"ОШИБКА ПРИ ОБРАБОТКЕ: {e}", flush=True)
@@ -272,8 +282,6 @@ def main():
             for event in longpoll.listen():
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     process_message(vk, event)
-                elif event.type == VkBotEventType.MESSAGE_EVENT:
-                    process_join_event(vk, event)
                     
         except Exception as e:
             print(f"!!! ОШИБКА LONG POLL: {e}. Переподключение через 5 сек... !!!", flush=True)
