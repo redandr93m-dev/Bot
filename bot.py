@@ -74,6 +74,17 @@ def get_inline_keyboard():
     }
     return json.dumps(inline_kb, ensure_ascii=False)
 
+def send_message(vk, peer_id, text, keyboard=None, is_inline=False):
+    # Генерируем уникальный random_id для каждого сообщения
+    rid = random.randint(1, 2147483647)
+    try:
+        if keyboard:
+            vk.messages.send(peer_id=peer_id, message=text, keyboard=keyboard, random_id=rid)
+        else:
+            vk.messages.send(peer_id=peer_id, message=text, random_id=rid)
+    except Exception as e:
+        print(f"Ошибка отправки сообщения: {e}")
+
 def process_message(vk, event):
     try:
         message = event.obj.message
@@ -82,46 +93,49 @@ def process_message(vk, event):
         text = message.get('text', '').strip()
         is_admin = check_is_admin(user_id)
         
+        print(f"DEBUG: Пришло сообщение: '{text}' от {user_id}")
+        
         if not text: return
 
         # --- АДМИНКА ---
         if is_admin:
             if text.lower() == '/clear':
                 conn = sqlite3.connect(DB_PATH); c = conn.cursor(); c.execute("DELETE FROM queue"); conn.commit(); conn.close()
-                vk.messages.send(peer_id=peer_id, message="🧹 Очередь полностью очищена!", keyboard=get_keyboard(True), random_id=0)
+                send_message(vk, peer_id, "🧹 Очередь очищена!", get_keyboard(True))
                 return
             elif text.lower() in ['👑 админка', '/admin']:
-                help_text = "👑 **Админка**\n\n`/clear` - очистить очередь\n`/del ID` - удалить ссылку\n`/queue` - очередь\n`/vip` - VIP-ссылки"
-                vk.messages.send(peer_id=peer_id, message=help_text, keyboard=get_keyboard(True), random_id=0)
+                help_text = "👑 **Админка**\n\n`/clear` - очистить\n`/queue` - очередь"
+                send_message(vk, peer_id, help_text, get_keyboard(True))
                 return
 
         # --- ПОЛЬЗОВАТЕЛЬСКИЕ КОМАНДЫ ---
         if text.lower() in ['/start', 'начать', 'привет', '📜 правила']:
             help_text = "🪷 **Привет!**\n\nОтправьте ссылку на пост ВК. Чтобы добавить её, лайкните VIP-посты и последнюю ссылку в очереди."
-            vk.messages.send(peer_id=peer_id, message=help_text, keyboard=get_keyboard(is_admin), random_id=0)
-            # Отдельным сообщением отправляем инлайн-кнопки чатов
-            vk.messages.send(peer_id=peer_id, message="👇 Наши чаты:", keyboard=get_inline_keyboard(), random_id=0)
+            send_message(vk, peer_id, help_text, get_keyboard(is_admin))
+            time.sleep(0.3)
+            send_message(vk, peer_id, "👇 Наши чаты:", get_inline_keyboard())
             return
         
         elif text.lower() in ['💬 наши чаты', 'наши чаты', 'чаты']:
-            vk.messages.send(peer_id=peer_id, message="👇 Нажмите на кнопку ниже:", keyboard=get_keyboard(is_admin), random_id=0)
-            vk.messages.send(peer_id=peer_id, message="Наши чаты:", keyboard=get_inline_keyboard(), random_id=0)
+            send_message(vk, peer_id, "👇 Нажмите на кнопку ниже:", get_keyboard(is_admin))
+            time.sleep(0.3)
+            send_message(vk, peer_id, "Наши чаты:", get_inline_keyboard())
             return
 
         elif text.lower() in ['💎 заказать vip', 'заказать vip']:
-            vk.messages.send(peer_id=peer_id, message=f"💎 Пишите админу:\n👉 {ADMIN_LINK}", keyboard=get_keyboard(is_admin), random_id=0)
+            send_message(vk, peer_id, f"💎 Пишите админу:\n👉 {ADMIN_LINK}", get_keyboard(is_admin))
             return
 
         elif text.lower() in ['📜 правила чата', 'правила чата']:
             for key in ('repost', 'like', 'comment', 'subscribe'):
-                vk.messages.send(peer_id=peer_id, message=RULES_TEXTS[key], keyboard=get_keyboard(is_admin), random_id=0)
-                time.sleep(0.2)
+                send_message(vk, peer_id, RULES_TEXTS[key], get_keyboard(is_admin))
+                time.sleep(0.3)
             return
 
-        vk.messages.send(peer_id=peer_id, message="Хаген вас не понял. Используйте кнопки.", keyboard=get_keyboard(is_admin), random_id=0)
+        send_message(vk, peer_id, "Хаген вас не понял. Используйте кнопки.", get_keyboard(is_admin))
 
     except Exception as e:
-        print(f"Ошибка при обработке: {e}")
+        print(f"КРИТИЧЕСКАЯ ОШИБКА В ОБРАБОТКЕ: {e}")
 
 def main():
     print("Запуск бота...")
