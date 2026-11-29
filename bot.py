@@ -14,7 +14,7 @@ from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 
-# ЖЕСТКО ЗАФИКСИРОВАННЫЙ ID АДМИНА
+# ГЛАВНЫЙ АДМИН (ТВОЙ ID)
 ADMIN_ID = 1120837312 
 
 VIP_GROUP_ID = -233786967
@@ -31,7 +31,6 @@ CHAT_LINKS = {
     'subscribe': 'https://vk.me/join/DkSp0OI6bsELNmstK_UBibN10KGmbGrSaio=',
 }
 
-# ТЕКСТ ПРАВИЛ ДЛЯ ЧАТОВ (ОСТАВИЛ БЕЗ ИЗМЕНЕНИЙ, ЧТОБЫ РАБОТАЛО ОПРЕДЕЛЕНИЕ)
 RULES_TEXTS = {
     'repost': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐏𝐄𝝥𝐎𝐂𝐓-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно репостим посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим репостнуть обязательные VIP─посты.\n\nОт количества репостов Ваших постов зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
     'like': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐋𝐀𝐘𝐊-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно лайкаем посты друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим поставить лайк на обязательные VIP─посты.\n\nОт количества лайков на Ваших постах зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
@@ -39,7 +38,6 @@ RULES_TEXTS = {
     'subscribe': f"ᅠᅠᅠᅠᅠᅠᅠ  Вы в 𝐒𝐔𝐁𝐒𝐂𝐑𝐈𝐁𝐄-Ч𝐀𝐓𝐄 ᅠᅠᅠᅠᅠᅠᅠ\n─────────────────────\n\nЗдесь мы взаимно подписываемся на сообщества друг друга.\nУчастие в ленте чата — Бесплатное✌\n\nВзамен мы просим подписаться на обязательные VIP─сообщества.\n\nОт количества подписчиков Вашего сообщества зависит охват поста и показы его в «Умной» ленте новостей, и как следствие — популярность и активность под постом.\n👇🏻👇🏻\n\nПРАВИЛА:\n───────\nРаботаем 15 через 5 + отработка VIP\nВ чате работает бот и контролирует все процессы.\nПо услуге VIP писать в личку админу: {ADMIN_LINK}",
 }
 
-# НОВОЕ ПРИВЕТСТВИЕ (КАК НА СКРИНШОТЕ, БЕЗ БОТОВ)
 WELCOME_TEXT = """🚨 В беседе работает Бот, он контролирует все процессы.
 
 ⬇️ У нас можно заказать ⬇️
@@ -72,6 +70,7 @@ def init_db():
     db_exec('CREATE TABLE IF NOT EXISTS queue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER)')
     db_exec('CREATE TABLE IF NOT EXISTS vip_links (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, owner_id INTEGER, item_id INTEGER, expires_at INTEGER DEFAULT 0)')
     db_exec('CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)')
+    db_exec('CREATE TABLE IF NOT EXISTS bans (user_id INTEGER PRIMARY KEY)') # Таблица для банов
     print("=== БАЗА ДАННЫХ ИНИЦИАЛИЗИРОВАНА ===", flush=True)
 
 init_db()
@@ -84,14 +83,19 @@ def check_is_admin(user_id):
     row = db_exec("SELECT 1 FROM admins WHERE user_id = ?", (user_id,), fetch=True)
     return bool(row)
 
+def check_is_banned(user_id):
+    row = db_exec("SELECT 1 FROM bans WHERE user_id = ?", (user_id,), fetch=True)
+    return bool(row)
+
 def get_keyboard(is_admin=False):
+    # Если это админ, первая кнопка - Админка, иначе - Наши чаты
     buttons = [
         [{"action": {"type": "text", "label": "💬 Наши чаты"}, "color": "primary"}],
         [{"action": {"type": "text", "label": "💎 Заказать VIP"}, "color": "positive"}],
         [{"action": {"type": "text", "label": "📜 Правила чата"}, "color": "secondary"}]
     ]
     if is_admin:
-        buttons.append([{"action": {"type": "text", "label": "👑 Консоль админа"}, "color": "negative"}])
+        buttons.insert(0, [{"action": {"type": "text", "label": "👑 Панель админа"}, "color": "negative"}])
     return json.dumps({"one_time": False, "buttons": buttons}, ensure_ascii=False)
 
 def get_inline_keyboard(action_type="chats"):
@@ -161,7 +165,9 @@ def process_message(vk, event):
         peer_id = msg['peer_id']
         user_id = msg['from_id']
         text = msg.get('text', '').strip()
+        
         is_admin = check_is_admin(user_id)
+        is_banned = check_is_banned(user_id)
 
         if not text: return
 
@@ -169,20 +175,34 @@ def process_message(vk, event):
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
+        # Проверка на бан
+        if is_banned and not is_admin:
+            send_msg(vk, peer_id, "⛔ Вы заблокированы в этом боте.")
+            return
+
         is_chat = peer_id > 2000000000
+        
+        # ВАЖНО: В чатах мы не отправляем обычную клавиатуру, только в личке
         kb_user = None if is_chat else get_keyboard(is_admin)
 
         # --- КОНСОЛЬ АДМИНА ---
         if is_admin:
-            if text.lower() in ['/admin', '👑 консоль админа', 'админка']:
+            # Кнопка "Панель админа" или команда /admin
+            if text.lower() in ['/admin', '👑 панель админа', 'админка']:
                 admin_text = (
-                    "👑 **Консоль администратора**\n\n"
-                    "Доступные команды:\n"
+                    "👑 **Панель администратора**\n\n"
+                    "**Управление очередью:**\n"
                     "`/clear` — Очистить очередь\n"
-                    "`/del 1` — Удалить ссылку по номеру\n"
-                    "`/vip ссылка` — Добавить обязательный пост\n"
-                    "`/queue` — Посмотреть очередь\n"
-                    "`/admins` — Список админов"
+                    "`/del 1` — Удалить ссылку\n"
+                    "`/vip ссылка` — Добавить VIP\n"
+                    "`/queue` — Посмотреть очередь\n\n"
+                    "**Управление админами:**\n"
+                    "`/admins` — Список админов\n"
+                    "`/add_admin ID` — Добавить админа\n"
+                    "`/del_admin ID` — Удалить админа\n\n"
+                    "**Управление блокировками:**\n"
+                    "`/ban ID` — Забанить\n"
+                    "`/unban ID` — Разбанить"
                 )
                 if is_chat:
                     send_msg(vk, peer_id, admin_text)
@@ -193,41 +213,82 @@ def process_message(vk, event):
 
             elif text.lower() == '/clear':
                 db_exec("DELETE FROM queue")
-                send_msg(vk, peer_id, "🧹 Очередь очищена!", None if is_chat else get_keyboard(True)); return
+                send_msg(vk, peer_id, "🧹 Очередь очищена!", kb_user); return
                 
             elif text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 10", fetch=True)
                 if not rows:
-                    send_msg(vk, peer_id, "Очередь пуста.", None if is_chat else get_keyboard(True))
+                    send_msg(vk, peer_id, "Очередь пуста.", kb_user)
                 else:
                     q_text = "📋 **Последние 10 ссылок:**\n\n"
                     for r in rows:
                         q_text += f"ID {r[0]} | от id{r[1]}: {r[2][:30]}...\n"
-                    send_msg(vk, peer_id, q_text, None if is_chat else get_keyboard(True))
+                    send_msg(vk, peer_id, q_text, kb_user)
                 return
 
             elif text.lower().startswith('/del '):
                 try:
                     q_id = int(text.split()[1])
                     db_exec("DELETE FROM queue WHERE id = ?", (q_id,))
-                    send_msg(vk, peer_id, f"🗑️ Ссылка {q_id} удалена!", None if is_chat else get_keyboard(True))
+                    send_msg(vk, peer_id, f"🗑️ Ссылка {q_id} удалена!", kb_user)
                 except: 
-                    send_msg(vk, peer_id, "Ошибка. Формат: /del 1", None if is_chat else get_keyboard(True))
+                    send_msg(vk, peer_id, "Ошибка. Формат: /del 1", kb_user)
                 return
 
             elif text.lower().startswith('/vip '):
                 m = re.search(r'wall(-?\d+)_(\d+)', text)
                 if not m:
-                    send_msg(vk, peer_id, "Ошибка. Формат: /vip https://vk.com/wall-123_456", None if is_chat else get_keyboard(True)); return
+                    send_msg(vk, peer_id, "Ошибка. Формат: /vip https://vk.com/wall-123_456", kb_user); return
                 v_owner, v_item = int(m.group(1)), int(m.group(2))
                 db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (text.split(maxsplit=1)[1], v_owner, v_item))
-                send_msg(vk, peer_id, f"✅ VIP добавлен: wall{v_owner}_{v_item}", None if is_chat else get_keyboard(True))
+                send_msg(vk, peer_id, f"✅ VIP добавлен: wall{v_owner}_{v_item}", kb_user)
+                return
+
+            # --- УПРАВЛЕНИЕ АДМИНАМИ ---
+            elif text.lower() == '/admins':
+                rows = db_exec("SELECT user_id FROM admins", fetch=True)
+                admin_list = f"Главный: id{ADMIN_ID}\n"
+                for r in rows:
+                    admin_list += f"Админ: id{r[0]}\n"
+                send_msg(vk, peer_id, f"👑 **Список админов:**\n\n{admin_list}", kb_user)
+                return
+
+            elif text.lower().startswith('/add_admin '):
+                try:
+                    new_admin = int(text.split()[1])
+                    db_exec("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (new_admin,))
+                    send_msg(vk, peer_id, f"✅ Пользователь id{new_admin} теперь админ!", kb_user)
+                except: send_msg(vk, peer_id, "Ошибка. Формат: /add_admin 123456", kb_user)
+                return
+
+            elif text.lower().startswith('/del_admin '):
+                try:
+                    del_admin = int(text.split()[1])
+                    db_exec("DELETE FROM admins WHERE user_id = ?", (del_admin,))
+                    send_msg(vk, peer_id, f"❌ Пользователь id{del_admin} больше не админ!", kb_user)
+                except: send_msg(vk, peer_id, "Ошибка. Формат: /del_admin 123456", kb_user)
+                return
+
+            # --- УПРАВЛЕНИЕ БАНАМИ ---
+            elif text.lower().startswith('/ban '):
+                try:
+                    ban_id = int(text.split()[1])
+                    db_exec("INSERT OR IGNORE INTO bans (user_id) VALUES (?)", (ban_id,))
+                    send_msg(vk, peer_id, f"⛔ Пользователь id{ban_id} забанен!", kb_user)
+                except: send_msg(vk, peer_id, "Ошибка. Формат: /ban 123456", kb_user)
+                return
+
+            elif text.lower().startswith('/unban '):
+                try:
+                    unban_id = int(text.split()[1])
+                    db_exec("DELETE FROM bans WHERE user_id = ?", (unban_id,))
+                    send_msg(vk, peer_id, f"✅ Пользователь id{unban_id} разбанен!", kb_user)
+                except: send_msg(vk, peer_id, "Ошибка. Формат: /unban 123456", kb_user)
                 return
 
         # --- ПОЛЬЗОВАТЕЛЬСКИЕ КОМАНДЫ ---
         if text.lower() in ['/start', 'начать', 'привет']:
             photo = get_photo_attachment(vk)
-            # Отправляем твое новое приветствие с картинкой
             send_msg(vk, peer_id, WELCOME_TEXT, kb_user, photo)
             time.sleep(0.3)
             send_msg(vk, peer_id, "👇 Меню чатов:", get_inline_keyboard("chats"))
@@ -273,6 +334,7 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "✅ Ссылка успешно добавлена в очередь!", kb_user)
             return
 
+        # Если бот не понял команду (и это не админ)
         send_msg(vk, peer_id, "Хаген вас не понял. Напишите /start.", kb_user)
 
     except Exception as e:
