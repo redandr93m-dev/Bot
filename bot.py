@@ -291,6 +291,7 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, q_text)
                 return
             
+            # ВОТ ОНА, КОМАНДА ДОБАВЛЕНИЯ VIP
             if text.lower().startswith('/addvip '):
                 m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
                 if not m:
