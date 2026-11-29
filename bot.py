@@ -22,11 +22,25 @@ PHOTO_POST_ID = 1
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 
 ADMIN_LINK = "https://vk.ru/id1120837312"
+
+# ОБНОВЛЕННЫЕ ССЫЛКИ
 CHAT_LINKS = {
     'repost':    'https://vk.me/join/evWhAZ9AdOeigGaos2k8fA3AztQDN2GOmH0=',
-    'like':      'https://vk.me/join/Dd64k8A5XX5T_MqqGyKt5sKGObREt1bkFcU=',
-    'comment':   'https://vk.me/join/gdzLngTPEUkoJm7Uh8YWrAOIgKw7n3oNOIw=',
-    'subscribe': 'https://vk.me/join/4zbXtPN51HAI5D3esLz7U3cgikuWoTQ6W74=',
+    'like':      'https://vk.me/join/UW35v3jCs6dasYzmlrFa_GEdose/J1husB8=',
+    'comment':   'https://vk.me/join/sVMYfpIqBtVw93yOPcNI5gGryRGonXBELAs=',
+    'subscribe': 'https://vk.me/join/DkSp0OI6bsELNmstK_UBibN10KGmbGrSaio=',
+}
+
+# =====================================================================
+# ВАЖНО: ВПИШИ СЮДА ID БЕСЕД (peer_id)
+# =====================================================================
+# Чтобы узнать ID: напиши боту в чате команду /start и посмотри логи на Amvera.
+# ID всегда начинается с 2000000...
+CHAT_IDS = {
+    'repost':    2000000001, # Вставь сюда реальный ID чата Репостов
+    'like':      2000000002, # Вставь сюда реальный ID чата Лайков
+    'comment':   2000000003, # Вставь сюда реальный ID чата Комментариев
+    'subscribe': 2000000004, # Вставь сюда реальный ID чата Подписок
 }
 
 RULES_TEXTS = {
@@ -143,6 +157,10 @@ def process_message(vk, event):
         kb_user = None if is_chat else get_keyboard(is_admin)
         kb_admin = None if is_chat else get_keyboard(True)
 
+        # --- ЛОГИРОВАНИЕ ID ЧАТА (поможет тебе узнать ID бесед) ---
+        if is_chat:
+            print(f"CHAT_ID: {peer_id} | Текст: {text}", flush=True)
+
         # --- АДМИНКА ---
         if is_admin:
             if text.lower() == '/clear':
@@ -186,11 +204,30 @@ def process_message(vk, event):
             send_msg(vk, peer_id, f"💎 Пишите админу:\n👉 {ADMIN_LINK}", kb_user)
             return
 
+        # --- УМНЫЕ ПРАВИЛА ---
         elif text.lower() in ['📜 правила чата', 'правила чата']:
             kb_rules = None if is_chat else get_keyboard(is_admin)
-            for key in ('repost', 'like', 'comment', 'subscribe'):
-                send_msg(vk, peer_id, RULES_TEXTS[key], kb_rules)
-                time.sleep(0.3)
+            
+            # Если пишут в личку — отправляем все 4 правила
+            if not is_chat:
+                for key in ('repost', 'like', 'comment', 'subscribe'):
+                    send_msg(vk, peer_id, RULES_TEXTS[key], kb_rules)
+                    time.sleep(0.3)
+            else:
+                # Если пишут в чат — определяем, в какой именно
+                chat_type = None
+                for c_type, c_id in CHAT_IDS.items():
+                    if c_id == peer_id:
+                        chat_type = c_type
+                        break
+                
+                if chat_type:
+                    # Нашли чат в списке — шлем только его правила
+                    send_msg(vk, peer_id, RULES_TEXTS[chat_type], kb_rules)
+                else:
+                    # Если ID чата нет в списке CHAT_IDS — шлем сообщение с просьбой настроить
+                    print(f"ВНИМАНИЕ: Пришло сообщение из неизвестного чата {peer_id}. Добавь его в CHAT_IDS.", flush=True)
+                    send_msg(vk, peer_id, "Этот чат не настроен в боте. Добавьте ID в CHAT_IDS.", kb_rules)
             return
 
         # --- ДОБАВЛЕНИЕ ССЫЛКИ ---
@@ -230,14 +267,8 @@ def main():
             print("=== УСПЕШНО ПОДКЛЮЧЕНО К LONG POLL ===", flush=True)
             
             for event in longpoll.listen():
-                # Ловим обычные сообщения
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     process_message(vk, event)
-                    
-                # Ловим системные события (вступление в чат)
-                elif event.type == VkBotEventType.MESSAGE_EVENT:
-                    # В ВК нет прямого "user_joined", но если бот видит системное сообщение о входе
-                    pass 
                     
         except Exception as e:
             print(f"!!! ОШИБКА LONG POLL: {e}. Переподключение через 5 сек... !!!", flush=True)
