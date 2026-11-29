@@ -6,6 +6,8 @@ import re
 import time
 import random
 import threading
+import urllib.request
+import urllib.parse
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 
 # =====================================================================
@@ -15,8 +17,10 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
+# ВСТАВЛЕННЫЙ ТОКЕН (ПОСЛЕ ТЕСТА СМЕНИТЬ ПАРОЛЬ!)
+USER_TOKEN = 'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzfBOZqBaylWiVbAPYzQPP-RoR93GDjbZQeL6PSBwzChjTu7T39P_WJZrMi882TeFg60zY9_3Okv5XaF4QQSE_J4SJNJci3HYSyE5942x8Gc8zQoRRVxOSsbyy3rZrWB1U8CpC63EEQBdDgzpCgfKETptrltw'
 
+VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 ADMIN_LINK = "https://vk.ru/id1120837312"
 
@@ -50,15 +54,39 @@ def init_db():
 init_db()
 
 # =====================================================================
+# ПРОВЕРКА ЛАЙКОВ (API VK)
+# =====================================================================
+def check_like(user_id, obj_type, owner_id, item_id):
+    """Возвращает True, если лайк есть, False если нет, и None при ошибке"""
+    if not USER_TOKEN: return None 
+    
+    url = 'https://api.vk.com/method/likes.isLiked'
+    params = {
+        'user_id': user_id, 
+        'type': obj_type, 
+        'owner_id': owner_id, 
+        'item_id': item_id, 
+        'access_token': USER_TOKEN, 
+        'v': '5.199'
+    }
+    data = urllib.parse.urlencode(params).encode('utf-8')
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=5) as response:
+            res = json.loads(response.read().decode('utf-8'))
+            if 'error' in res:
+                print(f"VK API Error: {res['error']}", flush=True)
+                return None
+            return res.get('response', {}).get('liked', 0) == 1
+    except Exception as e:
+        print(f"Ошибка сети check_like: {e}", flush=True)
+        return None
+
+# =====================================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =====================================================================
 def check_is_admin(user_id):
     if str(user_id) == str(ADMIN_ID): return True
     row = db_exec("SELECT 1 FROM admins WHERE user_id = ?", (user_id,), fetch=True)
-    return bool(row)
-
-def check_is_banned(user_id):
-    row = db_exec("SELECT 1 FROM bans WHERE user_id = ?", (user_id,), fetch=True)
     return bool(row)
 
 def get_user_name(vk, user_id):
@@ -98,36 +126,27 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, delete_after=Non
 
 def get_inline_keyboard(action_type="step1"):
     if action_type == "step1":
-        buttons = [
-            [{"action": {"type": "text", "label": "✅ Я выполнил VIP", "payload": json.dumps({"cmd": "step1_done"})}}]
-        ]
+        buttons = [[{"action": {"type": "text", "label": "✅ Я выполнил VIP", "payload": json.dumps({"cmd": "step1_done"})}}]]
     elif action_type == "step2":
-        buttons = [
-            [{"action": {"type": "text", "label": "✅ Я выполнил Очередь", "payload": json.dumps({"cmd": "step2_done"})}}]
-        ]
+        buttons = [[{"action": {"type": "text", "label": "✅ Я выполнил Очередь", "payload": json.dumps({"cmd": "step2_done"})}}]]
     return json.dumps({"inline": True, "buttons": buttons}, ensure_ascii=False)
 
 # =====================================================================
-# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ
+# ЛОГИКА ОЧЕРЕДИ
 # =====================================================================
 def add_to_queue(vk, peer_id, user_id, link, owner_id, item_id):
     count = db_exec("SELECT COUNT(*) FROM queue", fetch=True)[0][0]
-    
     if count >= 15:
-        # Удаляем самую старую
         oldest = db_exec("SELECT id FROM queue ORDER BY id ASC LIMIT 1", fetch=True)
         if oldest:
             db_exec("DELETE FROM queue WHERE id = ?", (oldest[0][0],))
-            
-            # Чтобы ID всегда были ровные (1, 2, 3...), сбрасываем автоинкремент и перенумеровываем
             db_exec("DELETE FROM sqlite_sequence WHERE name='queue'")
             rows = db_exec("SELECT user_id, link, type, owner_id, item_id FROM queue ORDER BY id ASC", fetch=True)
             db_exec("DELETE FROM queue")
             for r in rows:
                 db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", r)
 
-    db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, 'post', ?, ?)", 
-            (user_id, link, owner_id, item_id))
+    db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, 'post', ?, ?)", (user_id, link, owner_id, item_id))
     
     user_name = get_user_name(vk, user_id)
     success_text = (
@@ -199,47 +218,12 @@ def process_message(vk, event):
         text = msg.get('text', '').strip()
         
         is_admin = check_is_admin(user_id)
-        is_banned = check_is_banned(user_id)
 
         if not text: return
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
-        if is_banned and not is_admin: return
-
-        # --- ОБРАБОТКА НАЖАТИЙ КНОПОК КАК ТЕКСТА ---
-        if '✅ я выполнил vip' in text.lower():
-            start_step2(vk, peer_id, user_id)
-            return
-            
-        if '✅ я выполнил очередь' in text.lower():
-            row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
-            if row:
-                link, owner_id, item_id = row[0]
-                db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
-                add_to_queue(vk, peer_id, user_id, link, owner_id, item_id)
-            else:
-                send_msg(vk, peer_id, "⚠️ Сессия истекла. Отправьте ссылку заново.", delete_after=60)
-            return
-
-        # --- АДМИНКА ---
         if is_admin:
-            if text.lower() in ['/admin', '👑 панель админа', 'админка']:
-                admin_text = "👑 **Панель администратора**\n\n`/clear` `/queue` `/del ID`\n`/addvip ССЫЛКА`"
-                send_msg(vk, peer_id, admin_text)
-                return
-            
-            if text.lower().startswith('/addvip '):
-                m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
-                if not m:
-                    send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`")
-                    return
-                v_owner, v_item = int(m.group(2)), int(m.group(3))
-                vip_link = text.split(maxsplit=1)[1].strip()
-                db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
-                send_msg(vk, peer_id, f"✅ VIP-пост обновлен!")
-                return
-            
             if text.lower() == '/queue':
                 rows = db_exec("SELECT id, user_id, link FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
                 if not rows: send_msg(vk, peer_id, "Очередь пуста.")
@@ -250,55 +234,19 @@ def process_message(vk, event):
                         q_text += f"ID {r[0]} | {user_name}: {r[2]}\n"
                     send_msg(vk, peer_id, q_text)
                 return
-                
-            if text.lower() == '/clear':
-                db_exec("DELETE FROM queue")
-                # СБРОС ID: удаляем данные о последнем автоинкременте
-                db_exec("DELETE FROM sqlite_sequence WHERE name='queue'")
-                send_msg(vk, peer_id, "🧹 Очередь очищена! Нумерация сброшена.")
-                return
-                
-            if text.lower().startswith('/del '):
-                try:
-                    q_id = int(text.split()[1])
-                    db_exec("DELETE FROM queue WHERE id = ?", (q_id,))
-                    
-                    # Перенумеровываем оставшиеся, чтобы не было дырок в ID
-                    db_exec("DELETE FROM sqlite_sequence WHERE name='queue'")
-                    rows = db_exec("SELECT user_id, link, type, owner_id, item_id FROM queue ORDER BY id ASC", fetch=True)
-                    db_exec("DELETE FROM queue")
-                    for r in rows:
-                        db_exec("INSERT INTO queue (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", r)
-                        
-                    send_msg(vk, peer_id, f"🗑️ Ссылка удалена! Нумерация обновлена.")
-                except: send_msg(vk, peer_id, "Формат: /del 1")
-                return
 
         # --- ПОИСК ССЫЛКИ ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
         if m:
             owner_id, item_id = int(m.group(2)), int(m.group(3))
-            
-            # Заглушка проверки на одного юзера (для теста)
-            # count_user = db_exec("SELECT COUNT(*) FROM queue WHERE user_id = ?", (user_id,), fetch=True)[0][0]
-            # if count_user > 0:
-            #     send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
-
             start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
-            return
-
-        # --- НЕВЕРНАЯ ССЫЛКА ---
-        if 'vk.com/' in text or 'vk.ru/' in text:
-            try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
-            except: pass
-            send_msg(vk, peer_id, "❌ Нужна ссылка на конкретный пост, видео или клип.", delete_after=60)
             return
 
     except Exception as e:
         print(f"ОШИБКА ПРИ ОБРАБОТКЕ: {e}", flush=True)
 
 # =====================================================================
-# ОБРАБОТКА НАЖАТИЙ НА INLINE-КНОПКИ
+# ОБРАБОТКА НАЖАТИЙ (ПРОВЕРКА ЛАЙКОВ)
 # =====================================================================
 def process_message_event(vk, event):
     try:
@@ -307,16 +255,48 @@ def process_message_event(vk, event):
         peer_id = obj.peer_id
         event_id = obj.event_id
         payload = json.loads(obj.payload)
+        cmd = payload.get('cmd')
 
         try: vk.messages.sendMessageEventAnswer(event_id=event_id, user_id=user_id, peer_id=peer_id)
         except: pass
 
-        cmd = payload.get('cmd')
-
         if cmd == 'step1_done':
+            vip_row = db_exec("SELECT owner_id, item_id FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
+            if vip_row and USER_TOKEN:
+                v_owner, v_item = vip_row[0]
+                is_liked = check_like(user_id, 'post', v_owner, v_item)
+                
+                if is_liked is False:
+                    send_msg(vk, peer_id, "❌ Вы не поставили лайк на VIP-пост!", delete_after=60)
+                    return
+                elif is_liked is None:
+                    send_msg(vk, peer_id, "⚠️ Ошибка проверки лайка. Попробуйте позже.", delete_after=60)
+                    return
+            
             start_step2(vk, peer_id, user_id)
 
         elif cmd == 'step2_done':
+            queue_items = db_exec("SELECT owner_id, item_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
+            
+            if queue_items and USER_TOKEN:
+                send_msg(vk, peer_id, "⏳ Проверяю лайки в очереди...")
+                failed_links = []
+                
+                for q_owner, q_item in queue_items:
+                    res = check_like(user_id, 'post', q_owner, q_item)
+                    if res is False:
+                        failed_links.append(f"vk.com/wall{q_owner}_{q_item}")
+                    elif res is None:
+                        send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=60)
+                        return
+                    
+                    time.sleep(0.2)
+
+                if failed_links:
+                    links_text = "\n".join(failed_links)
+                    send_msg(vk, peer_id, f"❌ Вы пропустили лайки на эти посты:\n{links_text}\n\nПоставьте лайки и нажмите кнопку снова.", delete_after=120)
+                    return
+
             row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
             if row:
                 link, owner_id, item_id = row[0]
