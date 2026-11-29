@@ -15,7 +15,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# Ссылка на VIP-пост (замени на свой)
+# Сюда бот сам будет записывать последний добавленный VIP-пост
 VIP_POST_LINK = "https://vk.com/wall-233786967_123" 
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
@@ -51,6 +51,7 @@ WELCOME_TEXT = """🚨 В беседе работает Бот, он контр�
 DB_LOCK = threading.Lock()
 _PHOTO_CACHE = None
 _USER_NAME_CACHE = {}
+_STEP1_MSG_IDS = {} # Запоминаем ID сообщений первого шага для удаления
 
 def db_exec(query, params=(), fetch=False):
     with DB_LOCK:
@@ -77,7 +78,6 @@ init_db()
 # =====================================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =====================================================================
-# ВОТ ТЕ САМЫЕ ФУНКЦИИ, КОТОРЫХ НЕ ХВАТАЛО
 def check_is_admin(user_id):
     if str(user_id) == str(ADMIN_ID): return True
     row = db_exec("SELECT 1 FROM admins WHERE user_id = ?", (user_id,), fetch=True)
@@ -114,8 +114,7 @@ def get_user_name(vk, user_id):
 def delete_msg_after_delay(vk, peer_id, msg_id, delay=360):
     def _delete():
         time.sleep(delay)
-        try:
-            vk.messages.delete(message_ids=msg_id, delete_for_all=True)
+        try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
         except: pass
     threading.Thread(target=_delete, daemon=True).start()
 
@@ -142,9 +141,13 @@ def get_inline_keyboard(action_type="chats"):
             [{"action": {"type": "open_link", "link": CHAT_LINKS['comment'],   "label": "Комментарии 15/5"}}],
             [{"action": {"type": "open_link", "link": CHAT_LINKS['subscribe'], "label": "Подписки 15/5"}}]
         ]
-    elif action_type == "verify":
+    elif action_type == "step1":
         buttons = [
-            [{"action": {"type": "text", "label": "✅ Я всё выполнил(а)", "payload": json.dumps({"cmd": "verify_done"})}}]
+            [{"action": {"type": "text", "label": "✅ Я выполнил VIP", "payload": json.dumps({"cmd": "step1_done"})}}]
+        ]
+    elif action_type == "step2":
+        buttons = [
+            [{"action": {"type": "text", "label": "✅ Я выполнил Очередь", "payload": json.dumps({"cmd": "step2_done"})}}]
         ]
     return json.dumps({"inline": True, "buttons": buttons}, ensure_ascii=False)
 
@@ -152,7 +155,7 @@ def get_photo_attachment(vk):
     global _PHOTO_CACHE
     if _PHOTO_CACHE is not None: return _PHOTO_CACHE
     try:
-        res = vk.wall.getById(posts=f"{PHOTO_OWNER_ID}_{PHOTO_POST_ID}")
+        res = vk.wall.getById(posts=f"-243802986_1")
         if res and 'items' in res:
             post = res['items'][0]
             if 'attachments' in post:
@@ -167,42 +170,61 @@ def get_photo_attachment(vk):
     return None
 
 # =====================================================================
-# ЛОГИКА ПРОВЕРКИ
+# ЛОГИКА ПРОВЕРКИ (3 ШАГА)
 # =====================================================================
-def start_verification(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
+def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
     try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
     except: pass
 
-    queue_items = db_exec("SELECT link, user_id FROM queue ORDER BY id DESC LIMIT 5", fetch=True)
     db_exec("DELETE FROM verify_temp WHERE user_id = ?", (user_id,))
+    db_exec("INSERT INTO verify_temp (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, link_text, owner_id, item_id))
+
+    # Получаем актуальный VIP-пост (последний добавленный)
+    vip_row = db_exec("SELECT link FROM vip_links ORDER BY id DESC LIMIT 1", fetch=True)
+    current_vip = vip_row[0][0] if vip_row else VIP_POST_LINK
+
+    task_text = (
+        f"📌 **Шаг 1:** Поставьте лайк на наш обязательный VIP-пост:\n"
+        f"👉 {current_vip}\n\n"
+        f"⏳ **На выполнение дается 6 минут.**\n"
+        f"После выполнения нажмите кнопку ниже."
+    )
+    
+    # Отправляем 1 шаг и удаляем через 6 минут
+    msg_id_step1 = send_msg(vk, peer_id, task_text, get_inline_keyboard("step1"), delete_after=360)
+    if msg_id_step1:
+        _STEP1_MSG_IDS[user_id] = msg_id_step1
+
+def start_step2(vk, peer_id, user_id, event_id):
+    # Удаляем кнопку первого шага
+    if user_id in _STEP1_MSG_IDS:
+        try: vk.messages.delete(message_ids=_STEP1_MSG_IDS[user_id], delete_for_all=True)
+        except: pass
+        del _STEP1_MSG_IDS[user_id]
+
+    queue_items = db_exec("SELECT link, user_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
     
     if queue_items:
-        q_text = "🔍 **Проверьте посты из очереди:**\n\n"
+        q_text = "🔍 **Шаг 2:** Поставьте лайки по последним 15 ссылкам из очереди:\n\n"
         for i, item in enumerate(queue_items, 1):
             user_name = get_user_name(vk, item[1])
             q_text += f"{i}. [{user_name}] {item[0]}\n"
     else:
-        q_text = "🔍 Очередь пока пуста, пропускаем этот шаг.\n"
+        q_text = "🔍 **Шаг 2:** Очередь пока пуста, пропускаем этот шаг.\n"
 
     task_text = (
-        f"📌 **Шаг 1 из 2:** Поставьте лайк на наш обязательный VIP-пост:\n"
-        f"👉 {VIP_POST_LINK}\n\n"
-        f"📌 **Шаг 2 из 2:** Поставьте лайки по последним 5 ссылкам из очереди:\n\n"
         f"{q_text}\n"
-        f"⏳ **На выполнение: 6 мин.**\n"
-        f"После выполнения нажмите кнопку ниже, чтобы добавить вашу ссылку в очередь.\n\n"
-        f"─────────────────────\n"
-        f"👤 По услуге VIP писать в личку админу: {ADMIN_LINK}"
+        f"⏳ **На выполнение дается 6 минут.**\n"
+        f"После выполнения нажмите кнопку ниже."
     )
     
-    send_msg(vk, peer_id, task_text, get_inline_keyboard("verify"), delete_after=360)
-    db_exec("INSERT INTO verify_temp (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, link_text, owner_id, item_id))
-
+    send_msg(vk, peer_id, task_text, get_inline_keyboard("step2"), delete_after=360)
 
 # =====================================================================
 # ОБРАБОТКА СООБЩЕНИЙ
 # =====================================================================
 def process_message(vk, event):
+    global VIP_POST_LINK
     try:
         msg = event.obj.message
         peer_id = msg['peer_id']
@@ -223,10 +245,23 @@ def process_message(vk, event):
         kb_user = None if is_chat else get_keyboard(is_admin)
 
         # --- АДМИНКА ---
-        if is_admin and text.lower() in ['/admin', '👑 панель админа', 'админка']:
-            admin_text = "👑 **Панель администратора**\n\n`/clear` `/queue` `/del ID` `/vip ссылка`\n`/add_admin ID` `/del_admin ID`\n`/ban ID` `/unban ID`"
-            send_msg(vk, peer_id, admin_text, kb_user)
-            return
+        if is_admin:
+            if text.lower() in ['/admin', '👑 панель админа', 'админка']:
+                admin_text = "👑 **Панель администратора**\n\n`/clear` `/queue` `/del ID`\n`/add_admin ID` `/del_admin ID`\n`/ban ID` `/unban ID`\n`/addvip ССЫЛКА`"
+                send_msg(vk, peer_id, admin_text, kb_user)
+                return
+            
+            # Команда добавления VIP
+            if text.lower().startswith('/addvip '):
+                m = re.search(r'wall(-?\d+)_(\d+)', text)
+                if not m:
+                    send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`", kb_user)
+                    return
+                v_owner, v_item = int(m.group(1)), int(m.group(2))
+                vip_link = text.split(maxsplit=1)[1].strip()
+                db_exec("INSERT INTO vip_links (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
+                send_msg(vk, peer_id, f"✅ VIP-пост успешно обновлен!\nТеперь бот выдает его пользователям.", kb_user)
+                return
 
         # --- ПОИСК ССЫЛКИ НА ПОСТ / ВИДЕО / КЛИП ---
         m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
@@ -241,10 +276,11 @@ def process_message(vk, event):
             if count_user > 0:
                 send_msg(vk, peer_id, "❌ Вы уже добавляли ссылку. Дождитесь, пока её удалят.", delete_after=60); return
 
-            start_verification(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
+            # Запускаем 1 шаг
+            start_step1(vk, peer_id, user_id, text, owner_id, item_id, msg_id)
             return
 
-        # --- НЕВЕРНАЯ ССЫЛКА (ТОЛЬКО ПРОФИЛИ) ---
+        # --- НЕВЕРНАЯ ССЫЛКА (ПРОФИЛИ) ---
         if 'vk.com/' in text or 'vk.ru/' in text:
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=True)
             except: pass
@@ -262,7 +298,7 @@ def process_message(vk, event):
 
 
 # =====================================================================
-# ОБРАБОТКА НАЖАТИЙ НА INLINE-КНОПКИ
+# ОБРАБОТКА НАЖАТИЙ НА INLINE-КНОПКИ (ЛОГИКА 3 ШАГОВ)
 # =====================================================================
 def process_message_event(vk, event):
     try:
@@ -276,7 +312,14 @@ def process_message_event(vk, event):
             vk.messages.sendMessageEventAnswer(event_id=event_id, user_id=user_id, peer_id=peer_id)
         except: pass
 
-        if payload.get('cmd') == 'verify_done':
+        cmd = payload.get('cmd')
+
+        if cmd == 'step1_done':
+            # Пользователь нажал кнопку на 1 шаге. Отправляем 2 шаг.
+            start_step2(vk, peer_id, user_id, event_id)
+
+        elif cmd == 'step2_done':
+            # Пользователь нажал кнопку на 2 шаге. Добавляем в очередь и пишем успех.
             row = db_exec("SELECT link, owner_id, item_id FROM verify_temp WHERE user_id = ?", (user_id,), fetch=True)
             if row:
                 link, owner_id, item_id = row[0]
@@ -287,8 +330,8 @@ def process_message_event(vk, event):
                 user_name = get_user_name(vk, user_id)
                 success_text = (
                     f"👤 **{user_name}**, всё выполнено.\n"
-                    f"⏳ Ждём, через **5 публикаций**.\n"
-                    f"🙏 Спасибо, за Вашу активность.\n\n"
+                    f"⏳ Ждём вас через **5 публикаций**.\n"
+                    f"🙏 Спасибо за Вашу активность.\n\n"
                     f"─────────────────────\n"
                     f"👇 Ваша ссылка добавлена в очередь:\n{link}"
                 )
