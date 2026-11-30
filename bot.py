@@ -28,7 +28,12 @@ GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-WHITELIST_IDS = [1120837312, 200008025199]
+# БЕЛЫЙ СПИСОК (тестовые аккаунты)
+WHITELIST_IDS = [
+    1120837312,     # krasnii007
+    200008025199    # id200008025199
+]
+
 FAKE_CHECK = False 
 
 CHAT_NAMES = {
@@ -39,7 +44,7 @@ CHAT_NAMES = {
     'friend': 'Друзья 15/5| Хаген'
 }
 
-# ТЕПЕРЬ ЗДЕСЬ РЕАЛЬНЫЙ ID ЧАТА ДРУЗЕЙ
+# ID ЧАТОВ
 CHATS_CONFIG = {
     2000000006: 'like',
     2000000009: 'repost',
@@ -48,14 +53,16 @@ CHATS_CONFIG = {
     2000000010: 'friend' 
 }
 
+# ССЫЛКИ НА ЧАТЫ (не забудь вставить ссылку для Друзей)
 CHAT_LINKS = {
     'like': ['https://vk.me/join/rJDuS4jvI3O1lL1W2Tj7fZ4tEdgDq4bHqjU='],
     'repost': ['https://vk.me/join/AZQ1dxJeLipXrs/3Re7J7/L7'],
     'comment': ['https://vk.me/join/AZQ1d3yOSCqp2juksaTVTsRk'],
     'subscribe': ['https://vk.me/join/AZQ1d3ZmCyrkdBtTwskaYHAb'],
-    'friend': ['ССЫЛКА_НА_ЧАТ_ДРУЗЬЯ'] # НЕ ЗАБУДЬТЕ ВСТАВИТЬ ССЫЛКУ!
+    'friend': ['ССЫЛКА_НА_ЧАТ_ДРУЗЬЯ'] 
 }
 
+# ПУЛ ТОКЕНОВ
 USER_TOKENS = []
 env_token_1 = os.environ.get('USER_TOKEN_1')
 env_token_2 = os.environ.get('USER_TOKEN_2')
@@ -116,7 +123,7 @@ def send_msg(vk, peer_id, text, keyboard=None):
         logger.error(f"ОШИБКА ОТПРАВКИ (peer_id: {peer_id}): {e}")
 
 # =====================================================================
-# ФУНКЦИИ ПРОВЕРКИ
+# ФУНКЦИИ ПРОВЕРКИ (ЧЕРЕЗ USER TOKEN)
 # =====================================================================
 def get_random_user_api():
     if not USER_TOKENS: return None
@@ -226,7 +233,10 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
-        if user_id not in WHITELIST_IDS:
+        # 30 секунд для белого списка, 90 для остальных
+        if user_id in WHITELIST_IDS:
+            time.sleep(30) 
+        else:
             time.sleep(90)
             
         link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
@@ -417,7 +427,6 @@ def process_message(vk, event):
                 if len(parts) >= 2:
                     link = parts[1]
                     days = int(parts[2]) if len(parts) > 2 else 0
-                    # Добавил 'id' в парсер VIP
                     m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', link)
                     if m:
                         expires = int(time.time()) + (days * 86400) if days > 0 else 0
@@ -453,7 +462,6 @@ def process_message(vk, event):
             return
 
         if chat_type != 'private':
-            # Ищем все ссылки (включая id)
             m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
             short_link_match = re.search(r'vk\.(?:com|ru)/([a-zA-Z0-9_]+)', text)
             
@@ -468,7 +476,7 @@ def process_message(vk, event):
                 db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
                 
                 if user_id in WHITELIST_IDS:
-                    send_msg(vk, peer_id, "⏳ Принято! Вы в белом списке, проверяю мгновенно...")
+                    send_msg(vk, peer_id, "⏳ Принято! Вы в белом списке, проверяю (30 сек)...")
                 else:
                     send_msg(vk, peer_id, "⏳ Принято! Проверяю через 1.5 минуты...")
                     
