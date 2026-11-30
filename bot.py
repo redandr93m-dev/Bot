@@ -6,8 +6,19 @@ import re
 import time
 import random
 import threading
+import logging
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
+
+# =====================================================================
+# НАСТРОЙКА ЛОГИРОВАНИЯ
+# =====================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format='[%(asctime)s] %(levelname)s: %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
 
 # =====================================================================
 # НАСТРОЙКИ
@@ -62,7 +73,7 @@ def init_db():
             c.execute(f'CREATE TABLE IF NOT EXISTS verify_{chat_type} (user_id INTEGER PRIMARY KEY, link TEXT, owner_id INTEGER, item_id INTEGER)')
         conn.commit()
         conn.close()
-    print("=== БАЗА ДАННЫХ ГОТОВА ===", flush=True)
+    logger.info("=== БАЗА ДАННЫХ ГОТОВА ===")
 
 init_db()
 _VERIFY_IN_PROGRESS.clear()
@@ -87,7 +98,8 @@ def get_user_name(vk, user_id):
             if name:
                 _USER_NAME_CACHE[user_id] = name
                 return name
-    except: pass
+    except Exception as e:
+        logger.error(f"Ошибка получения имени для {user_id}: {e}")
     return f"id{user_id}"
 
 def send_msg(vk, peer_id, text, keyboard=None):
@@ -97,7 +109,7 @@ def send_msg(vk, peer_id, text, keyboard=None):
         if keyboard: kwargs['keyboard'] = keyboard.get_keyboard()
         return vk.messages.send(**kwargs)
     except Exception as e: 
-        print(f"ОШИБКА ОТПРАВКИ: {e}", flush=True)
+        logger.error(f"ОШИБКА ОТПРАВКИ (peer_id: {peer_id}): {e}")
 
 # =====================================================================
 # КЛАВИАТУРЫ
@@ -150,6 +162,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
         f"💬 По всем вопросам: {ADMIN_LINK}"
     )
     send_msg(vk, peer_id, text, keyboard=kb)
+    logger.info(f"[ОЧЕРЕДЬ] Пользователь {user_name} ({user_id}) добавлен в {chat_type}")
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
@@ -164,7 +177,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id)
         
     except Exception as e:
-        print(f"ОШИБКА В ПОТОКЕ ПРОВЕРКИ: {e}", flush=True)
+        logger.error(f"[ПРОВЕРКА] Ошибка у {user_id}: {e}")
         send_msg(vk, peer_id, "❌ Произошла ошибка при проверке. Попробуйте еще раз.")
     finally:
         _VERIFY_IN_PROGRESS.discard(user_id)
@@ -241,26 +254,27 @@ def handle_message_event(vk, event):
     if isinstance(payload, str):
         payload = json.loads(payload)
     
+    cmd = payload.get('cmd')
+    logger.info(f"[PAYLOAD] Получено событие от {event.obj.user_id}. Команда: {cmd}, Данные: {payload}")
+
     try:
         vk.messages.sendMessageEventAnswer(
             event_id=event.obj.event_id,
             user_id=event.obj.user_id,
             peer_id=event.obj.peer_id
         )
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error(f"Ошибка sendMessageEventAnswer: {e}")
 
-    cmd = payload.get('cmd')
     peer_id = event.obj.peer_id
     chat_type = CHATS_CONFIG.get(peer_id, 'private')
     chat_name = CHAT_NAMES.get(chat_type, 'Личные сообщения')
 
-    # Обработка как новых, так и старых команд (защита от старых кнопок)
     if cmd == 'rules':
         c_type = payload.get('type')
         send_rules(vk, peer_id, c_type)
         
-    elif cmd in ['admin_back', 'admin_panel']:
+    elif cmd in ['admin_back', 'admin_panel', 'admin_stats_text']:
         help_text = (
             f"👑 АДМИН-ПАНЕЛЬ (чат: {chat_name})\n\n"
             "Выберите действие на клавиатуре ниже или используйте команды:\n"
@@ -269,7 +283,7 @@ def handle_message_event(vk, event):
         )
         send_msg(vk, peer_id, help_text, keyboard=get_admin_kb())
 
-    elif cmd in ['admin_stats', 'stats']: # 'stats' — это старое название кнопки
+    elif cmd in ['admin_stats', 'stats']:
         offset = payload.get('offset', 0)
         show_vip = payload.get('vip', 0)
         text, kb = build_stats_message(vk, chat_type, offset, bool(show_vip))
@@ -278,6 +292,7 @@ def handle_message_event(vk, event):
     elif cmd == 'admin_del_q':
         q_id = payload.get('id')
         db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (q_id,))
+        logger.info(f"[УДАЛЕНИЕ] Удалена запись {q_id} из очереди {chat_type}")
         send_msg(vk, peer_id, f"✅ Ссылка удалена из очереди.")
         text, kb = build_stats_message(vk, chat_type, 0, False)
         send_msg(vk, peer_id, text, keyboard=kb)
@@ -285,20 +300,22 @@ def handle_message_event(vk, event):
     elif cmd == 'admin_del_v':
         v_id = payload.get('id')
         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (v_id,))
+        logger.info(f"[УДАЛЕНИЕ] Удален VIP {v_id} из {chat_type}")
         send_msg(vk, peer_id, f"✅ VIP-пост удален.")
         text, kb = build_stats_message(vk, chat_type, 0, True)
         send_msg(vk, peer_id, text, keyboard=kb)
 
-    elif cmd in ['admin_add_help', 'addvip_help']: # Защита от старых кнопок
+    elif cmd in ['admin_add_help', 'addvip_help']:
         text = "➕ Чтобы добавить VIP, напишите в чат команду:\n/addvip ССЫЛКА [дней]\n\nПример:\n/addvip https://vk.com/wall-123_456 7\n(0 дней = навсегда)"
         send_msg(vk, peer_id, text)
         
-    elif cmd in ['admin_del_help', 'delvip_help']: # Защита от старых кнопок
+    elif cmd in ['admin_del_help', 'delvip_help']:
         text = "🗑️ Чтобы удалить VIP, нажмите на кнопку Статистика и выберите VIP-очередь, там будут кнопки удаления."
         send_msg(vk, peer_id, text)
         
-    elif cmd in ['admin_clear', 'clearvip']: # Защита от старых кнопок
+    elif cmd in ['admin_clear', 'clearvip']:
         db_exec(f"DELETE FROM vip_{chat_type}")
+        logger.info(f"[ОЧИСТКА] Все VIP удалены в {chat_type}")
         send_msg(vk, peer_id, f"🧹 Все VIP чата {chat_name} успешно удалены.")
 
 def get_rules_text(chat_type):
@@ -333,15 +350,27 @@ def process_message(vk, event):
         
         if not text: return
         
+        # ОЧИСТКА ТЕКСТА ОТ УПОМИНАНИЙ
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
         
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
+        logger.info(f"[СООБЩЕНИЕ] От {user_id} в {chat_type}: '{text}'")
+
         # =========================================================
         # АДМИН-КОМАНДЫ
         # =========================================================
         if str(user_id) == str(ADMIN_ID):
+            
+            # --- ИСПРАВЛЕНИЕ: Текстовая кнопка "Статистика" ---
+            clean_text = text.replace('📊', '').replace('Статистика', '').strip().lower()
+            if clean_text == '' and 'статистика' in text.lower():
+                logger.info(f"[АДМИН] Нажата текстовая кнопка Статистика")
+                text_out, kb = build_stats_message(vk, chat_type, 0, False)
+                send_msg(vk, peer_id, text_out, keyboard=kb)
+                return
+
             if text.lower() == '/admin':
                 help_text = (
                     f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
@@ -368,8 +397,10 @@ def process_message(vk, event):
                         table_v = f"vip_{chat_type}"
                         db_exec(f"INSERT INTO {table_v} (link, type, owner_id, item_id, expires_at) VALUES (?, ?, ?, ?, ?)", 
                                 (link, chat_type, owner, item, expires))
+                        logger.info(f"[АДМИН] Добавлен VIP {link} в {chat_type} на {days} дн.")
                         send_msg(vk, peer_id, f"✅ VIP добавлен в чат {CHAT_NAMES.get(chat_type)} на {days} дн. (0 = навсегда)", keyboard=get_main_reply_kb())
                     else:
+                        logger.warning(f"[АДМИН] Неверный формат ссылки: {link}")
                         send_msg(vk, peer_id, "❌ Неверный формат ссылки. Пример: /addvip https://vk.com/wall-123_456 0", keyboard=get_main_reply_kb())
                 else:
                     send_msg(vk, peer_id, "❌ Формат: /addvip https://vk.com/wall-123_456 0", keyboard=get_main_reply_kb())
@@ -377,6 +408,7 @@ def process_message(vk, event):
             
             if text.lower() == '/clearvip':
                 db_exec(f"DELETE FROM vip_{chat_type}")
+                logger.info(f"[АДМИН] Очищены все VIP в {chat_type}")
                 send_msg(vk, peer_id, f"🧹 Все VIP чата {CHAT_NAMES.get(chat_type)} удалены.", keyboard=get_main_reply_kb())
                 return
 
@@ -416,6 +448,7 @@ def process_message(vk, event):
                 item = int(m.group(3)) if m.group(3) else 0
                 
                 db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, owner, item))
+                logger.info(f"[ССЫЛКА] Пользователь {user_id} отправил ссылку {text} в {chat_type}")
                 send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
                 _VERIFY_IN_PROGRESS.add(user_id)
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
@@ -427,6 +460,7 @@ def process_message(vk, event):
                     return
                 
                 db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, 0, 0))
+                logger.info(f"[ССЫЛКА] Пользователь {user_id} отправил короткую ссылку {text} в {chat_type}")
                 send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
                 _VERIFY_IN_PROGRESS.add(user_id)
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
@@ -434,32 +468,37 @@ def process_message(vk, event):
                 
             else:
                 if 'vk.com' in text or 'vk.ru' in text:
+                    logger.warning(f"[ССЫЛКА] Не удалось распознать ссылку: {text}")
                     send_msg(vk, peer_id, "❌ Не удалось распознать ссылку. Пришлите ссылку на пост (wall), видео (video) или группу (club).")
                 else:
+                    logger.warning(f"[ССЫЛКА] Пользователь {user_id} отправил непонятный текст: {text}")
                     send_msg(vk, peer_id, "❌ Пожалуйста, отправьте ссылку на ваш пост или группу для выполнения задания.")
 
     except Exception as e:
-        print(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", flush=True)
+        logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", exc_info=True)
 
 # =====================================================================
 # ЗАПУСК
 # =====================================================================
 def main():
-    if VK_TOKEN == 'ТОКЕН_БОТА': return
+    if VK_TOKEN == 'ТОКЕН_БОТА': 
+        logger.error("Токен не указан!")
+        return
+        
     vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
     vk = vk_session.get_api()
     
     while True:
         try:
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
-            print("=== БОТ ЗАПУЩЕН ===", flush=True)
+            logger.info("=== БОТ ЗАПУЩЕН ===")
             for event in longpoll.listen():
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     process_message(vk, event)
                 elif event.type == VkBotEventType.MESSAGE_EVENT:
                     handle_message_event(vk, event)
         except Exception as e:
-            print(f"ОШИБКА: {e}. Ждем 5 сек...", flush=True)
+            logger.error(f"ОШИБКА LONGPOLL: {e}. Ждем 5 сек...")
             time.sleep(5)
 
 if __name__ == '__main__':
