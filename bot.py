@@ -3,39 +3,41 @@ import vk_api
 import time
 
 # =====================================================================
-# НАСТРОЙКИ (берем из переменных окружения Amvera)
+# НАСТРОЙКИ
 # =====================================================================
-USER_TOKEN = os.environ.get('USER_TOKEN_1') # Личный токен админа
-BOT_ID = -243802986 # ID вашего сообщества (со знаком минус)
+VK_TOKEN = os.environ.get('VK_TOKEN')
+INVITE_LINK = "rJDuS4jvI3O1lL1W2Tj7fZ4tEdgDq4bHqjU=" # Ваша ссылка (без https://vk.me/join/)
 
 def main():
-    if not USER_TOKEN:
-        print("❌ ОШИБКА: Нет USER_TOKEN_1 в переменных окружения!", flush=True)
+    if not VK_TOKEN:
+        print("❌ ОШИБКА: Нет VK_TOKEN в переменных!", flush=True)
         return
 
+    print("=== ПОПЫТКА ВСТУПИТЬ В БЕСЕДУ ЧЕРЕЗ БОТА ===", flush=True)
+
     try:
-        # Подключаемся от имени ЛИЧНОГО аккаунта (User Token)
-        vk_session = vk_api.VkApi(token=USER_TOKEN)
+        # Подключаемся от имени сообщества (бота)
+        vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
         vk = vk_session.get_api()
         
-        print("=== СКРИПТ СОЗДАНИЯ БЕСЕДЫ ===", flush=True)
+        # Метод для вступления в чат по ссылке-приглашению
+        # vk_api обертка, поэтому передаем link как есть
+        response = vk.messages.joinChatByInviteLink(link=INVITE_LINK)
         
-        # Создаем беседу. В название пишем "Тестовая беседа"
-        # Сразу добавляем туда бота (BOT_ID)
-        response = vk.messages.createChat(
-            title="Лайки 15/5 |Хаген (Новая)",
-            user_ids=[BOT_ID]
-        )
+        print(f"✅ БОТ УСПЕШНО ВСТУПИЛ В БЕСЕДУ!", flush=True)
+        print(f"ID БЕСЕДЫ (chat_id): {response}", flush=True)
         
-        # Получаем ID созданной беседы
-        chat_id = response.get('chat_id')
-        print(f"✅ БЕСЕДА СОЗДАНА!", flush=True)
-        print(f"ID БЕСЕДЫ (peer_id): 200000000{chat_id}", flush=True)
-        print(f"Скопируйте этот ID и пришлите его разработчику.", flush=True)
+        print("Теперь напишите любое сообщение в этой беседе, чтобы бот зафиксировал peer_id.", flush=True)
         
+    except vk_api.exceptions.ApiError as e:
+        if e.code == 9:
+            print(f"❌ ОШИБКА ВК: Flood Control. ВК временно заблокировал действие. Подождите 10-15 минут.", flush=True)
+        elif e.code == 103:
+            print(f"❌ ОШИБКА ВК: Не удалось вступить. Возможно, ссылка устарела или бот не может вступать по ней.", flush=True)
+        else:
+            print(f"❌ ОШИБКА ВК: {e}", flush=True)
     except Exception as e:
-        print(f"❌ ОШИБКА: {e}", flush=True)
-        print("Возможно, User Token устарел или у бота нет прав.", flush=True)
+        print(f"❌ ОБЩАЯ ОШИБКА: {e}", flush=True)
 
 if __name__ == '__main__':
     main()
