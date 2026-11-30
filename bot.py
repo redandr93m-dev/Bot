@@ -6,8 +6,6 @@ import re
 import time
 import random
 import threading
-import urllib.request
-import urllib.parse
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
@@ -20,7 +18,6 @@ ADMIN_ID = 1120837312
 
 FAKE_CHECK = True 
 
-# Названия чатов для красивого вывода
 CHAT_NAMES = {
     'like': 'Лайки | Хаген',
     'repost': 'Репосты | Хаген',
@@ -28,7 +25,6 @@ CHAT_NAMES = {
     'subscribe': 'Подписки 15/5| Хаген'
 }
 
-# ID чатов (из логов амвера)
 CHATS_CONFIG = {
     2000000001: 'like',
     2000000002: 'repost',
@@ -36,7 +32,6 @@ CHATS_CONFIG = {
     2000000004: 'subscribe'
 }
 
-# ССЫЛКИ НА ДРУГИЕ ЧАТЫ
 CHAT_LINKS = {
     'like': ['https://vk.me/join/Dd64k8A5XX5T_MqqGyKt5sKGObREt1bkFcU='],
     'repost': ['https://vk.me/join/evWhAZ9AdOeigGaos2k8fA3AztQDN2GOmH0='],
@@ -51,8 +46,6 @@ if env_token_1: USER_TOKENS.append(env_token_1)
 # =====================================================================
 # БАЗА ДАННЫХ
 # =====================================================================
-_token_bans = {}
-_token_lock = threading.Lock()
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 _VERIFY_IN_PROGRESS = set()
 DB_LOCK = threading.Lock()
@@ -71,6 +64,8 @@ def init_db():
     print("=== БАЗА ДАННЫХ ГОТОВА ===", flush=True)
 
 init_db()
+# Очищаем зависшие проверки при перезапуске бота
+_VERIFY_IN_PROGRESS.clear()
 
 def db_exec(query, params=(), fetch=False):
     with DB_LOCK:
@@ -137,24 +132,36 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
     kb = get_user_kb(chat_type)
     chat_name = CHAT_NAMES.get(chat_type, chat_type)
     
-    text = f"👤 {user_name}, всё выполнено.\n⏳ Ждём вас через 5 публикаций.\n\n👇 Ваша ссылка добавлена в чат ({chat_name}):\n{link}"
+    text = f"✅ {user_name}, всё выполнено!\n⏳ Ждём вас через 5 публикаций.\n\n👇 Ваша ссылка добавлена в чат ({chat_name}):\n{link}"
     send_msg(vk, peer_id, text, keyboard=kb)
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
-    row = db_exec(f"SELECT link, owner_id, item_id FROM verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
-    if not row: 
+    try:
+        # Минимальная задержка для теста (0.5 сек), чтобы не казалось, что бот завис
+        time.sleep(0.5) 
+        
+        row = db_exec(f"SELECT link, owner_id, item_id FROM verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
+        if not row: 
+            return
+
+        link, owner_id, item_id = row[0]
+        
+        # --- ИМИТАЦИЯ ПРОВЕРКИ (ТЕСТ) ---
+        # В будущем здесь будет реальная проверка, а пока просто пропускаем
+        pass
+
+        # Удаляем из временной таблицы проверок
+        db_exec(f"DELETE FROM verify_{chat_type} WHERE user_id = ?", (user_id,))
+        
+        # Добавляем в очередь и отправляем сообщение об успехе
+        add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id)
+        
+    except Exception as e:
+        print(f"ОШИБКА В ПОТОКЕ ПРОВЕРКИ: {e}", flush=True)
+        send_msg(vk, peer_id, "❌ Произошла ошибка при проверке. Попробуйте еще раз.")
+    finally:
+        # ГАРАНТИРОВАННО снимаем блокировку, чтобы бот не зависал навсегда
         _VERIFY_IN_PROGRESS.discard(user_id)
-        return
-
-    link, owner_id, item_id = row[0]
-    
-    vips = db_exec(f"SELECT owner_id, item_id, type FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > {int(time.time())}", fetch=True)
-    if not vips:
-        send_msg(vk, peer_id, f"⚠️ Админ еще не добавил VIP-посты для чата {CHAT_NAMES.get(chat_type, chat_type)}.")
-
-    db_exec(f"DELETE FROM verify_{chat_type} WHERE user_id = ?", (user_id,))
-    add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id)
-    _VERIFY_IN_PROGRESS.discard(user_id)
 
 def handle_message_event(vk, event):
     payload = event.obj.payload
@@ -193,7 +200,6 @@ def process_message(vk, event):
         
         if not text: return
         
-        # Очистка от тегов в беседах
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
         
@@ -208,7 +214,6 @@ def process_message(vk, event):
                     link = parts[1]
                     days = int(parts[2]) if len(parts) > 2 else 0
                     
-                    # Парсер: wall, video, clip, club, public, а также просто ссылки на группы
                     m = re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', link)
                     if m:
                         owner = int(m.group(2))
@@ -266,26 +271,28 @@ def process_message(vk, event):
 
         # --- ОТПРАВКА ССЫЛКИ ПОЛЬЗОВАТЕЛЕМ ---
         if chat_type != 'private':
-            # ТЕПЕРЬ ИЩЕМ И ГРУППЫ (club/public), И ПОСТЫ (wall/video/clip)
             m = re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', text)
             
             if m:
                 if user_id in _VERIFY_IN_PROGRESS:
-                    send_msg(vk, peer_id, "⏳ Подождите, идет проверка.")
+                    send_msg(vk, peer_id, "⏳ Подождите, ваша предыдущая ссылка еще проверяется.")
                     return
                 
-                # Если это группа (item_id = 0), то ссылка валидна
                 owner = int(m.group(2))
                 item = int(m.group(3)) if m.group(3) else 0
                 
                 db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, owner, item))
+                
+                # Сообщение, что проверка пошла
                 send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
                 
+                # Добавляем в список заблокированных от спама
                 _VERIFY_IN_PROGRESS.add(user_id)
+                
+                # Запускаем поток, который быстро все проверит и выдаст ответ
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
                 return
             else:
-                # Если бот увидел просто текст/ссылку, но не распознал формат
                 if 'vk.com' in text or 'vk.ru' in text:
                     send_msg(vk, peer_id, "❌ Не удалось распознать ссылку. Пришлите ссылку на пост (wall), видео (video) или группу (club).")
                 else:
