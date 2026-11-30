@@ -37,7 +37,7 @@ CHAT_NAMES = {
     'subscribe': 'Подписки 15/5| Хаген'
 }
 
-# НОВЫЕ ID ЧАТОВ ИЗ ЛОГОВ
+# НОВЫЕ ID ЧАТОВ
 CHATS_CONFIG = {
     2000000006: 'like',      # Лайки
     2000000009: 'repost',    # Репосты
@@ -45,9 +45,9 @@ CHATS_CONFIG = {
     2000000008: 'subscribe'  # Подписки
 }
 
-# ОБНОВИ ССЫЛКИ НА НОВЫЕ БЕСЕДЫ!
+# ОБНОВИ ССЫЛКИ!
 CHAT_LINKS = {
-    'like': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_ЛАЙКИ'],
+    'like': ['https://vk.me/join/rJDuS4jvI3O1lL1W2Tj7fZ4tEdgDq4bHqjU='], # Пример (может быть старая ссылка)
     'repost': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_РЕПОСТЫ'],
     'comment': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_КОММЕНТАРИИ'],
     'subscribe': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_ПОДПИСКИ']
@@ -345,6 +345,7 @@ def process_message(vk, event):
         user_id = msg['from_id']
         text = msg.get('text', '').strip()
         
+        # МЯГКАЯ МОДЕРАЦИЯ (без удаления)
         if str(user_id) != str(ADMIN_ID) and user_id != -GROUP_ID:
             is_link = bool(re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', text)) or \
                       bool(re.search(r'vk\.(?:com|ru)/[a-zA-Z0-9_]+', text))
@@ -353,12 +354,9 @@ def process_message(vk, event):
             is_admin_button = any(kw in text.lower() for kw in ['статистика', 'vip-очередь', 'к админке', 'добавить vip', 'удалить vip', 'очистить все'])
             
             if not is_link and not is_button and not is_admin_button:
-                try:
-                    vk.messages.delete(message_ids=msg['id'], delete_for_all=1)
-                    logger.info(f"[МОДЕРАЦИЯ] Удалено сообщение от {user_id} (не ссылка): {text}")
-                except Exception as e:
-                    logger.warning(f"[МОДЕРАЦИЯ] Не удалось удалить (нет прав?): {e}")
-                    send_msg(vk, peer_id, "⚠️ У меня нет прав на удаление сообщений. Выдайте мне права администратора.")
+                # Вместо удаления просто пишем предупреждение
+                send_msg(vk, peer_id, f"⚠️ {get_user_name(vk, user_id)}, здесь можно отправлять только ссылки!")
+                logger.info(f"[МОДЕРАЦИЯ] Предупреждение выдано {user_id} за текст: {text}")
                 return
 
         if not text: return
