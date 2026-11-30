@@ -20,7 +20,15 @@ ADMIN_ID = 1120837312
 
 FAKE_CHECK = True 
 
-# ID чатов (убедитесь, что они правильные)
+# Названия чатов для красивого вывода
+CHAT_NAMES = {
+    'like': 'Лайки | Хаген',
+    'repost': 'Репосты | Хаген',
+    'comment': 'Комментарии | Хаген',
+    'subscribe': 'Подписки 15/5| Хаген'
+}
+
+# ID чатов (из логов амвера)
 CHATS_CONFIG = {
     2000000001: 'like',
     2000000002: 'repost',
@@ -127,10 +135,12 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
     
     user_name = get_user_name(vk, user_id)
     kb = get_user_kb(chat_type)
-    send_msg(vk, peer_id, f"👤 **{user_name}**, всё выполнено.\n⏳ Ждём вас через **5 публикаций**.\n\n👇 Ваша ссылка добавлена (Чат: {chat_type}):\n{link}", keyboard=kb)
+    chat_name = CHAT_NAMES.get(chat_type, chat_type)
+    
+    text = f"👤 {user_name}, всё выполнено.\n⏳ Ждём вас через 5 публикаций.\n\n👇 Ваша ссылка добавлена в чат ({chat_name}):\n{link}"
+    send_msg(vk, peer_id, text, keyboard=kb)
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
-    time.sleep(2)
     row = db_exec(f"SELECT link, owner_id, item_id FROM verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
     if not row: 
         _VERIFY_IN_PROGRESS.discard(user_id)
@@ -138,10 +148,9 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
 
     link, owner_id, item_id = row[0]
     
-    # Проверка VIP (тут только проверка наличия)
     vips = db_exec(f"SELECT owner_id, item_id, type FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > {int(time.time())}", fetch=True)
     if not vips:
-        send_msg(vk, peer_id, f"⚠️ Админ еще не добавил VIP-посты для чата **{chat_type}**.")
+        send_msg(vk, peer_id, f"⚠️ Админ еще не добавил VIP-посты для чата {CHAT_NAMES.get(chat_type, chat_type)}.")
 
     db_exec(f"DELETE FROM verify_{chat_type} WHERE user_id = ?", (user_id,))
     add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id)
@@ -151,8 +160,26 @@ def handle_message_event(vk, event):
     payload = event.obj.payload
     if isinstance(payload, str):
         payload = json.loads(payload)
+    
+    try:
+        vk.messages.sendMessageEventAnswer(
+            event_id=event.obj.event_id,
+            user_id=event.obj.user_id,
+            peer_id=event.obj.peer_id
+        )
+    except Exception:
+        pass
+
     if payload.get('cmd') == 'rules':
-        send_msg(vk, event.obj.peer_id, f"📜 **Правила чата {payload.get('type')}:**\n1. Добавьте админа в друзья.\n2. Выполните условия.\n3. За 10 приглашенных — VIP на 1 день!")
+        c_type = payload.get('type')
+        chat_name = CHAT_NAMES.get(c_type, c_type)
+        rules_text = (
+            f"📜 Правила чата {chat_name}:\n"
+            "1. Добавьте админа в друзья: https://vk.ru/id1120837312\n"
+            "2. Выполните условия.\n"
+            "3. За 10 приглашенных — VIP на 1 день!"
+        )
+        send_msg(vk, event.obj.peer_id, rules_text)
 
 # =====================================================================
 # ОСНОВНОЙ ОБРАБОТЧИК
@@ -165,41 +192,43 @@ def process_message(vk, event):
         text = msg.get('text', '').strip()
         
         if not text: return
+        
+        # Очистка от тегов в беседах
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
+        text = re.sub(r'^@club\d+\s*', '', text).strip()
+        
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
+        chat_name = CHAT_NAMES.get(chat_type, 'Личные сообщения')
 
-        # --- КОМАНДЫ АДМИНА (В ЛЮБОМ ЧАТЕ) ---
+        # --- КОМАНДЫ АДМИНА ---
         if str(user_id) == str(ADMIN_ID):
-            # /addvip <ссылка> <дней>
             if text.lower().startswith('/addvip '):
                 parts = text.split()
                 if len(parts) >= 2:
                     link = parts[1]
                     days = int(parts[2]) if len(parts) > 2 else 0
                     
-                    # Универсальный парсер ссылок (пост или группа для подписок)
+                    # Парсер: wall, video, clip, club, public, а также просто ссылки на группы
                     m = re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', link)
                     if m:
-                        o_type = m.group(1)
                         owner = int(m.group(2))
-                        if not owner < 0: owner = -owner # Для групп всегда минус
+                        if not owner < 0: owner = -owner
                         item = int(m.group(3)) if m.group(3) else 0
                         
                         expires = int(time.time()) + (days * 86400) if days > 0 else 0
                         table_v = f"vip_{chat_type}"
                         db_exec(f"INSERT INTO {table_v} (link, type, owner_id, item_id, expires_at) VALUES (?, ?, ?, ?, ?)", 
                                 (link, chat_type, owner, item, expires))
-                        send_msg(vk, peer_id, f"✅ VIP добавлен в чат **{chat_type}** на {days} дн.", keyboard=get_main_reply_kb())
+                        send_msg(vk, peer_id, f"✅ VIP добавлен в чат {chat_name} на {days} дн. (0 = навсегда)", keyboard=get_main_reply_kb())
                     else:
                         send_msg(vk, peer_id, "❌ Неверный формат ссылки.", keyboard=get_main_reply_kb())
                 else:
-                    send_msg(vk, peer_id, "❌ Формат: `/addvip https://vk.com/wall-123_456 0` (0 = навсегда).", keyboard=get_main_reply_kb())
+                    send_msg(vk, peer_id, "❌ Формат: /addvip https://vk.com/wall-123_456 0", keyboard=get_main_reply_kb())
                 return
             
-            # /clearvip
             elif text.lower() == '/clearvip':
                 db_exec(f"DELETE FROM vip_{chat_type}")
-                send_msg(vk, peer_id, f"🧹 Все VIP чата {chat_type} удалены.", keyboard=get_main_reply_kb())
+                send_msg(vk, peer_id, f"🧹 Все VIP чата {chat_name} удалены.", keyboard=get_main_reply_kb())
                 return
 
         # --- КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ ---
@@ -207,7 +236,7 @@ def process_message(vk, event):
             kb = VkKeyboard(inline=True)
             for c_type, links in CHAT_LINKS.items():
                 if c_type != chat_type and links:
-                    kb.add_openlink_button(f'Чат {c_type}', link=links[0])
+                    kb.add_openlink_button(f'Чат {CHAT_NAMES.get(c_type, c_type)}', link=links[0])
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
@@ -216,35 +245,51 @@ def process_message(vk, event):
             return
 
         elif text.lower() in ['📜 правила чата', 'правила чата', '/start']:
-            send_msg(vk, peer_id, f"📜 **Правила чата {chat_type}:**\n1. Добавьте админа в друзья.\n2. Выполните условия.\n3. За 10 приглашенных — VIP на 1 день!", keyboard=get_main_reply_kb())
+            rules_text = (
+                f"📜 Правила чата {chat_name}:\n"
+                "1. Добавьте админа в друзья: https://vk.ru/id1120837312\n"
+                "2. Выполните условия.\n"
+                "3. За 10 приглашенных — VIP на 1 день!"
+            )
+            send_msg(vk, peer_id, rules_text, keyboard=get_main_reply_kb())
             return
 
         elif text.lower() == '/admin':
             help_text = (
-                "👑 **Админ-команды:**\n\n"
-                "`/addvip ССЫЛКА [дней]` — добавить VIP (0 - навсегда)\n"
-                "`/clearvip` — удалить все VIP\n\n"
-                "Пример: `/addvip https://vk.com/wall-123_456 7`"
+                f"👑 Админ-команды (чат: {chat_name}):\n\n"
+                "/addvip ССЫЛКА [дней] — добавить VIP (0 - навсегда)\n"
+                "/clearvip — удалить все VIP\n\n"
+                "Пример: /addvip https://vk.com/wall-123_456 7"
             )
             send_msg(vk, peer_id, help_text, keyboard=get_main_reply_kb())
             return
 
-        # --- ОТПРАВКА ССЫЛКИ ---
+        # --- ОТПРАВКА ССЫЛКИ ПОЛЬЗОВАТЕЛЕМ ---
         if chat_type != 'private':
-            # Ищем ссылки на посты, видео или клипы
-            m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
+            # ТЕПЕРЬ ИЩЕМ И ГРУППЫ (club/public), И ПОСТЫ (wall/video/clip)
+            m = re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', text)
+            
             if m:
                 if user_id in _VERIFY_IN_PROGRESS:
                     send_msg(vk, peer_id, "⏳ Подождите, идет проверка.")
                     return
                 
-                owner, item = int(m.group(2)), int(m.group(3))
+                # Если это группа (item_id = 0), то ссылка валидна
+                owner = int(m.group(2))
+                item = int(m.group(3)) if m.group(3) else 0
+                
                 db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, owner, item))
                 send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
                 
                 _VERIFY_IN_PROGRESS.add(user_id)
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
                 return
+            else:
+                # Если бот увидел просто текст/ссылку, но не распознал формат
+                if 'vk.com' in text or 'vk.ru' in text:
+                    send_msg(vk, peer_id, "❌ Не удалось распознать ссылку. Пришлите ссылку на пост (wall), видео (video) или группу (club).")
+                else:
+                    send_msg(vk, peer_id, "❌ Пожалуйста, отправьте ссылку на ваш пост или группу для выполнения задания.")
 
     except Exception as e:
         print(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", flush=True)
