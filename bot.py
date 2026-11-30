@@ -17,15 +17,15 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# ВКЛЮЧИТЬ ИМИТАЦИЮ ПРОВЕРКИ (True - проверка типа "пройдена", False - реальная проверка)
+# ВКЛЮЧИТЬ ИМИТАЦИЮ (True - для тестов, False - реальная проверка)
 FAKE_CHECK = True 
 
-# ID ЧАТОВ (ОБЯЗАТЕЛЬНО ЗАПОЛНИ!)
+# ID ЧАТОВ (ВПИШИ СВОИ ID!)
 CHATS_CONFIG = {
     2000000001: 'repost',
     2000000002: 'like',
     2000000003: 'comment',
-    2000000004: 'subscribe'
+    2000000004: 'subscribe' # <-- ID чата подписок
 }
 
 # ТОКЕНЫ
@@ -56,7 +56,7 @@ DB_LOCK = threading.Lock()
 _USER_NAME_CACHE = {}
 
 # =====================================================================
-# БАЗА ДАННЫХ (ДИНАМИЧЕСКИЕ ТАБЛИЦЫ)
+# БАЗА ДАННЫХ
 # =====================================================================
 def init_db():
     with DB_LOCK:
@@ -87,7 +87,7 @@ def db_exec(query, params=(), fetch=False):
             conn.close()
 
 # =====================================================================
-# ПРОВЕРКА ЛАЙКОВ И ТОКЕНОВ
+# ПРОВЕРКА (ЛАЙКИ И ПОДПИСКИ)
 # =====================================================================
 def get_available_token():
     now = time.time()
@@ -97,22 +97,27 @@ def get_available_token():
                 return token
     return None
 
-def check_like(user_id, obj_type, owner_id, item_id):
-    # ЗАГЛУШКА
+def check_like_or_sub(user_id, obj_type, owner_id, item_id):
     if FAKE_CHECK:
-        time.sleep(10.0) # Имитируем задержку, как при реальном запросе
-        return True # Всегда говорим, что лайк стоит
+        time.sleep(10.0) 
+        return True 
 
-    # РЕАЛЬНАЯ ПРОВЕРКА
     token = get_available_token()
     if not token: return None
     
-    vk_type = 'post'
-    if obj_type == 'clip' or obj_type == 'video': vk_type = obj_type
-    elif obj_type == 'wall': vk_type = 'post'
+    # Если это подписка
+    if obj_type == 'subscribe':
+        url = 'https://api.vk.com/method/groups.isMember'
+        params = {'group_id': abs(owner_id), 'user_id': user_id, 'access_token': token, 'v': '5.199'}
+    else:
+        # Если лайк
+        vk_type = 'post'
+        if obj_type == 'clip' or obj_type == 'video': vk_type = obj_type
+        elif obj_type == 'wall': vk_type = 'post'
+            
+        url = 'https://api.vk.com/method/likes.isLiked'
+        params = {'user_id': user_id, 'type': vk_type, 'owner_id': owner_id, 'item_id': item_id, 'access_token': token, 'v': '5.199'}
         
-    url = 'https://api.vk.com/method/likes.isLiked'
-    params = {'user_id': user_id, 'type': vk_type, 'owner_id': owner_id, 'item_id': item_id, 'access_token': token, 'v': '5.199'}
     data = urllib.parse.urlencode(params).encode('utf-8')
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=5) as response:
@@ -122,7 +127,11 @@ def check_like(user_id, obj_type, owner_id, item_id):
                 if err_code == 9:
                     with _token_lock: _token_bans[token] = time.time() + 900
                 return None
-            return res.get('response', {}).get('liked', 0) == 1
+            
+            if obj_type == 'subscribe':
+                return res.get('response', 0) == 1
+            else:
+                return res.get('response', {}).get('liked', 0) == 1
     except: return None
 
 # =====================================================================
@@ -156,7 +165,7 @@ def send_msg(vk, peer_id, text, delete_after=None):
     except: pass
 
 # =====================================================================
-# ЛОГИКА (С УЧЕТОМ ТИПА ЧАТА)
+# ЛОГИКА
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
     table_q = f"queue_{chat_type}"
@@ -171,10 +180,11 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
             for r in rows:
                 db_exec(f"INSERT INTO {table_q} (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", r)
 
-    db_exec(f"INSERT INTO {table_q} (user_id, link, type, owner_id, item_id) VALUES (?, ?, 'post', ?, ?)", (user_id, link, owner_id, item_id))
+    item_type = 'subscribe' if chat_type == 'subscribe' else 'post'
+    db_exec(f"INSERT INTO {table_q} (user_id, link, type, owner_id, item_id) VALUES (?, ?, ?, ?, ?)", (user_id, link, item_type, owner_id, item_id))
     
     user_name = get_user_name(vk, user_id)
-    send_msg(vk, peer_id, f"👤 **{user_name}**, всё выполнено.\n⏳ Ждём вас через **5 публикаций**.\n\n👇 Ваша ссылка добавлена в очередь:\n{link}", delete_after=360)
+    send_msg(vk, peer_id, f"👤 **{user_name}**, всё выполнено.\n⏳ Ждём вас через **5 публикаций**.\n\n👇 Ваша ссылка добавлена в очередь (Чат: {chat_type}):\n{link}", delete_after=360)
 
 def check_vip_background(vk, peer_id, chat_type, user_id, wait_time=60):
     time.sleep(wait_time) 
@@ -186,21 +196,20 @@ def check_vip_background(vk, peer_id, chat_type, user_id, wait_time=60):
         _VERIFY_IN_PROGRESS.discard(user_id)
         return
 
-    vips = db_exec(f"SELECT owner_id, item_id FROM {table_v}", fetch=True)
+    vips = db_exec(f"SELECT owner_id, item_id, type FROM {table_v}", fetch=True)
     
     if vips:
         failed_vips = []
         api_error = False
-        for v_owner, v_item in vips:
-            is_liked = check_like(user_id, 'post', v_owner, v_item)
-            if is_liked is None:
+        for v_owner, v_item, v_type in vips:
+            is_done = check_like_or_sub(user_id, v_type, v_owner, v_item)
+            if is_done is None:
                 api_error = True
                 break
-            if is_liked is False:
-                failed_vips.append(f"vk.com/wall{v_owner}_{v_item}")
+            if is_done is False:
+                failed_vips.append(f"vk.com/wall{v_owner}_{v_item}" if v_type != 'subscribe' else f"vk.com/club{abs(v_owner)}")
             
-            if not FAKE_CHECK:
-                time.sleep(10.0) 
+            if not FAKE_CHECK: time.sleep(10.0) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -208,7 +217,7 @@ def check_vip_background(vk, peer_id, chat_type, user_id, wait_time=60):
             _VERIFY_IN_PROGRESS.discard(user_id)
             return
         if failed_vips:
-            send_msg(vk, peer_id, f"❌ Вы пропустили лайки на VIP-посты:\n" + "\n".join(failed_vips), delete_after=120)
+            send_msg(vk, peer_id, f"❌ Вы пропустили подписки/лайки на VIP (Чат: {chat_type}):\n" + "\n".join(failed_vips), delete_after=120)
             db_exec(f"DELETE FROM {table_t} WHERE user_id = ?", (user_id,))
             _VERIFY_IN_PROGRESS.discard(user_id)
             return
@@ -226,21 +235,20 @@ def check_queue_background(vk, peer_id, chat_type, user_id, wait_time=60):
         return
 
     link, owner_id, item_id = row[0]
-    queue_items = db_exec(f"SELECT owner_id, item_id FROM {table_q} ORDER BY id DESC LIMIT 15", fetch=True)
+    queue_items = db_exec(f"SELECT owner_id, item_id, type FROM {table_q} ORDER BY id DESC LIMIT 15", fetch=True)
     
     if queue_items:
         failed_links = []
         api_error = False
-        for q_owner, q_item in queue_items:
-            res = check_like(user_id, 'post', q_owner, q_item)
+        for q_owner, q_item, q_type in queue_items:
+            res = check_like_or_sub(user_id, q_type, q_owner, q_item)
             if res is False:
-                failed_links.append(f"vk.com/wall{q_owner}_{q_item}")
+                failed_links.append(f"vk.com/wall{q_owner}_{q_item}" if q_type != 'subscribe' else f"vk.com/club{abs(q_owner)}")
             elif res is None:
                 api_error = True
                 break 
             
-            if not FAKE_CHECK:
-                time.sleep(10.0) 
+            if not FAKE_CHECK: time.sleep(10.0) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -248,7 +256,7 @@ def check_queue_background(vk, peer_id, chat_type, user_id, wait_time=60):
             _VERIFY_IN_PROGRESS.discard(user_id)
             return
         if failed_links:
-            send_msg(vk, peer_id, f"❌ Вы пропустили лайки на эти посты:\n" + "\n".join(failed_links), delete_after=120)
+            send_msg(vk, peer_id, f"❌ Вы пропустили подписки/лайки в очереди (Чат: {chat_type}):\n" + "\n".join(failed_links), delete_after=120)
             db_exec(f"DELETE FROM {table_t} WHERE user_id = ?", (user_id,))
             _VERIFY_IN_PROGRESS.discard(user_id)
             return
@@ -270,7 +278,8 @@ def start_step1(vk, peer_id, chat_type, user_id, link_text, owner_id, item_id, m
         _VERIFY_IN_PROGRESS.discard(user_id)
         return
 
-    task_text = f"📌 **Шаг 1:** Поставьте лайки на наши обязательные VIP-посты (Чат: {chat_type}):\n\n"
+    action_text = "подписаться на сообщества" if chat_type == 'subscribe' else "поставить лайки на посты"
+    task_text = f"📌 **Шаг 1 (Чат: {chat_type}):** Нужно {action_text}:\n\n"
     for i, v in enumerate(vips, 1):
         task_text += f"{i}. {v[0]}\n"
     task_text += f"\n⏳ **Проверка занимает время, подождите...**"
@@ -286,7 +295,8 @@ def start_step2(vk, peer_id, chat_type, user_id, wait_time=60):
     queue_items = db_exec(f"SELECT link, user_id FROM {table_q} ORDER BY id DESC LIMIT 15", fetch=True)
     
     if queue_items:
-        q_text = "🔍 **Шаг 2:** Поставьте лайки по последним 15 ссылкам из очереди:\n\n"
+        action_text = "Подпишитесь на сообщества" if chat_type == 'subscribe' else "Поставьте лайки на посты"
+        q_text = f"🔍 **Шаг 2 (Чат: {chat_type}):** {action_text} из очереди:\n\n"
         for i, item in enumerate(queue_items, 1):
             user_name = get_user_name(vk, item[1])
             q_text += f"{i}. [{user_name}] {item[0]}\n"
@@ -328,7 +338,7 @@ def process_message(vk, event):
                 if chat_type == 'private': return
                 table_q = f"queue_{chat_type}"
                 rows = db_exec(f"SELECT id, user_id, link FROM {table_q} ORDER BY id DESC LIMIT 15", fetch=True)
-                if not rows: send_msg(vk, peer_id, "Очередь пуста.")
+                if not rows: send_msg(vk, peer_id, f"Очередь чата {chat_type} пуста.")
                 else:
                     q_text = f"📋 **Очередь чата {chat_type}:**\n\n"
                     for r in rows:
@@ -342,62 +352,82 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, "❌ Эту команду нужно писать в самом чате.")
                     return
                     
-                m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
-                if not m:
-                    send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`")
-                    return
-                v_owner, v_item = int(m.group(2)), int(m.group(3))
+                # Ищем ссылку на пост ИЛИ на группу (для подписок)
+                if chat_type == 'subscribe':
+                    m = re.search(r'(?:vk\.(?:com|ru)/)?(club|public)?(\d+)', text)
+                    if not m:
+                        send_msg(vk, peer_id, "❌ Ошибка. Пришли ссылку на сообщество (например, vk.com/club123).")
+                        return
+                    v_owner = -int(m.group(2)) # Делаем ID отрицательным для группы
+                    v_item = 0
+                else:
+                    m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
+                    if not m:
+                        send_msg(vk, peer_id, "❌ Ошибка формата. Пример: `/addvip https://vk.com/wall-123_456`")
+                        return
+                    v_owner, v_item = int(m.group(2)), int(m.group(3))
+                
                 vip_link = text.split(maxsplit=1)[1].strip()
+                item_type = 'subscribe' if chat_type == 'subscribe' else 'post'
                 
                 exists = db_exec(f"SELECT 1 FROM {table_v} WHERE owner_id = ? AND item_id = ?", (v_owner, v_item), fetch=True)
                 if exists:
-                    send_msg(vk, peer_id, "⚠️ Этот VIP-пост уже добавлен в базу этого чата!")
+                    send_msg(vk, peer_id, f"⚠️ Эта ссылка уже добавлена в VIP чата {chat_type}!")
                     return
                 
                 count = db_exec(f"SELECT COUNT(*) FROM {table_v}", fetch=True)[0][0]
                 if count >= 10:
-                    send_msg(vk, peer_id, f"⚠️ Достигнут лимит в 10 VIP-постов для чата {chat_type}!")
+                    send_msg(vk, peer_id, f"⚠️ Достигнут лимит в 10 VIP-ссылок для чата {chat_type}!")
                     return
 
-                db_exec(f"INSERT INTO {table_v} (link, type, owner_id, item_id) VALUES (?, 'post', ?, ?)", (vip_link, v_owner, v_item))
-                send_msg(vk, peer_id, f"✅ VIP-пост добавлен для чата **{chat_type}**!\nВсего: {count + 1}/10")
+                db_exec(f"INSERT INTO {table_v} (link, type, owner_id, item_id) VALUES (?, ?, ?, ?)", (vip_link, item_type, v_owner, v_item))
+                send_msg(vk, peer_id, f"✅ VIP добавлен для чата **{chat_type}**!\nВсего: {count + 1}/10")
                 return
                 
             if text.lower() == '/clearvip':
                 if chat_type == 'private': return
                 db_exec(f"DELETE FROM {table_v}")
-                send_msg(vk, peer_id, f"🧹 Список VIP-постов для чата **{chat_type}** очищен!")
+                send_msg(vk, peer_id, f"🧹 VIP чата **{chat_type}** очищен!")
                 return
 
-        m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
-        if m:
-            if user_id in _VERIFY_IN_PROGRESS:
-                send_msg(vk, peer_id, "⏳ Вы уже в процессе добавления ссылки. Подождите.", delete_after=30)
+        # --- ОБРАБОТКА ССЫЛОК ОТ ЮЗЕРОВ ---
+        if chat_type == 'subscribe':
+            # Для чата подписок ищем ссылку на группу
+            m = re.search(r'(?:vk\.(?:com|ru)/)?(club|public)?(\d+)', text)
+            if m:
+                if user_id in _VERIFY_IN_PROGRESS:
+                    send_msg(vk, peer_id, "⏳ Подождите, идет проверка.", delete_after=30)
+                    return
+                owner_id = -int(m.group(2))
+                item_id = 0
+                start_step1(vk, peer_id, chat_type, user_id, text, owner_id, item_id, msg_id)
                 return
-            
-            if chat_type == 'private':
-                send_msg(vk, peer_id, "❌ Пожалуйста, отправляйте ссылки в соответствующие чаты.", delete_after=60)
-                return
-
-            owner_id, item_id = int(m.group(2)), int(m.group(3))
-            table_q = f"queue_{chat_type}"
-            table_v = f"vip_{chat_type}"
-            
-            in_queue = db_exec(f"SELECT 1 FROM {table_q} WHERE owner_id = ? AND item_id = ?", (owner_id, item_id), fetch=True)
-            if in_queue:
-                send_msg(vk, peer_id, "⚠️ Эта ссылка уже находится в очереди!", delete_after=60)
-                return
+        else:
+            # Для остальных чатов ищем ссылку на пост
+            m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
+            if m:
+                if user_id in _VERIFY_IN_PROGRESS:
+                    send_msg(vk, peer_id, "⏳ Подождите, идет проверка.", delete_after=30)
+                    return
+                owner_id, item_id = int(m.group(2)), int(m.group(3))
                 
-            in_vip = db_exec(f"SELECT 1 FROM {table_v} WHERE owner_id = ? AND item_id = ?", (owner_id, item_id), fetch=True)
-            if in_vip:
-                send_msg(vk, peer_id, "⚠️ Эта ссылка уже есть в списке VIP-постов! Выберите другую.", delete_after=60)
-                return
+                table_q = f"queue_{chat_type}"
+                table_v = f"vip_{chat_type}"
+                
+                in_queue = db_exec(f"SELECT 1 FROM {table_q} WHERE owner_id = ? AND item_id = ?", (owner_id, item_id), fetch=True)
+                if in_queue:
+                    send_msg(vk, peer_id, "⚠️ Эта ссылка уже в очереди!", delete_after=60)
+                    return
+                in_vip = db_exec(f"SELECT 1 FROM {table_v} WHERE owner_id = ? AND item_id = ?", (owner_id, item_id), fetch=True)
+                if in_vip:
+                    send_msg(vk, peer_id, "⚠️ Эта ссылка в VIP!", delete_after=60)
+                    return
 
-            start_step1(vk, peer_id, chat_type, user_id, text, owner_id, item_id, msg_id)
-            return
+                start_step1(vk, peer_id, chat_type, user_id, text, owner_id, item_id, msg_id)
+                return
 
     except Exception as e:
-        print(f"ОШИБКА ПРИ ОБРАБОТКЕ: {e}", flush=True)
+        print(f"ОШИБКА: {e}", flush=True)
 
 def main():
     if VK_TOKEN == 'ТОКЕН_БОТА': return
