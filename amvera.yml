@@ -2,14 +2,12 @@ meta:
   environment: python
   toolchain:
     name: pip
-    version: 3.10 # или твоя версия
+    version: 3.10
 
 build:
-  requirements: requirements.txt
-  script: bot.py
+  requirementsPath: requirements.txt
+  useCache: true
 
 run:
-  command: python bot.py
-  # ЭТА СТРОКА ВАЖНА ДЛЯ FLASK:
-  ports:
-    - "5000:5000"
+  scriptName: bot.py
+  containerPort: 5000
