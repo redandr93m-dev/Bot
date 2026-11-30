@@ -22,20 +22,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # =====================================================================
-# НАСТРОЙКИ (БЕРЕМ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ AMVERA)
+# НАСТРОЙКИ
 # =====================================================================
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-# НАСТРОЙКИ ДЛЯ АВТОРИЗАЦИИ (VK ID)
+# НАСТРОЙКИ ДЛЯ АВТОРИЗАЦИИ
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
 REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://run-vkbot-xagen.amvera.io/callback')
-
-# БЕЛЫЙ СПИСОК УДАЛЕН
-WHITELIST_IDS = []
 
 CHAT_NAMES = {
     'like': 'Лайки 15/5 |Хаген',
@@ -94,14 +91,6 @@ def db_exec(query, params=(), fetch=False):
         finally:
             conn.close()
 
-def get_user_name(vk, user_id):
-    try:
-        res = vk.users.get(user_ids=user_id)
-        if res and len(res) > 0:
-            return f"{res[0].get('first_name', '')} {res[0].get('last_name', '')}".strip()
-    except: pass
-    return f"id{user_id}"
-
 def send_msg(vk, peer_id, text, keyboard=None):
     rid = random.randint(1, 2147483647)
     try:
@@ -109,33 +98,27 @@ def send_msg(vk, peer_id, text, keyboard=None):
         if keyboard: kwargs['keyboard'] = keyboard.get_keyboard()
         return vk.messages.send(**kwargs)
     except Exception as e: 
-        logger.error(f"ОШИБКА ОТПРАВКИ (peer_id {peer_id}): {e}")
+        logger.error(f"ОШИБКА ОТПРАВКИ: {e}")
 
 # =====================================================================
 # ФУНКЦИИ ПРОВЕРКИ
 # =====================================================================
 def check_like(user_id, owner_id, item_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
-    if not token_row:
-        return False
-    
-    user_token = token_row[0][0]
+    if not token_row: return False
     try:
-        api = vk_api.VkApi(token=user_token).get_api()
+        api = vk_api.VkApi(token=token_row[0][0]).get_api()
         res = api.likes.isLiked(type='post', owner_id=owner_id, item_id=item_id, user_id=user_id)
         return res.get('liked', 0) == 1
-    except Exception as e:
-        logger.error(f"Ошибка проверки лайка у {user_id}: {e}")
-        return False
+    except: return False
 
-# Заглушки (пока работаем только с лайками, остальное можно дописать позже)
 def check_repost(user_id, owner_id, item_id): return True 
 def check_subscribe(user_id, group_id): return True 
 def check_comment(user_id, owner_id, item_id): return True 
 def check_friend(user_id, target_id): return True 
 
 # =====================================================================
-# ВЕБ-СЕРВЕР ДЛЯ АВТОРИЗАЦИИ (FLASK)
+# ВЕБ-СЕРВЕР ДЛЯ АВТОРИЗАЦИИ
 # =====================================================================
 app = Flask(__name__)
 
@@ -157,7 +140,7 @@ def callback():
         vk_bot = vk_api.VkApi(token=VK_TOKEN).get_api()
         send_msg(vk_bot, user_id, "✅ Авторизация прошла успешно! Теперь я могу проверять твои лайки. Пришли ссылку еще раз.")
         
-        return "✅ Авторизация прошла успешно! Вернитесь в ВК и проверьте личные сообщения."
+        return "✅ Авторизация прошла успешно! Вернитесь в ВК."
     except Exception as e:
         logger.error(f"Ошибка OAuth: {e}")
         return f"Ошибка авторизации: {e}", 400
@@ -167,13 +150,12 @@ def run_flask():
     app.run(host='0.0.0.0', port=port)
 
 # =====================================================================
-# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ
+# ОЧЕРЕДЬ
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
     user_count = db_exec(f"SELECT COUNT(*) FROM {table_q} WHERE user_id = ?", (user_id,), fetch=True)[0][0]
     
-    # Теперь лимит 1 ссылка для всех (белого списка нет)
     if user_count >= 1:
         send_msg(vk, peer_id, "❌ Вы уже находитесь в очереди. Дождитесь своей очереди.")
         return
@@ -184,11 +166,10 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         if oldest: db_exec(f"DELETE FROM {table_q} WHERE id = ?", (oldest[0][0],))
         
     db_exec(f"INSERT INTO {table_q} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
-    send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n📌 Чат: {CHAT_NAMES.get(chat_type)}\n\n👇 Ссылка:\n{link}\n\n💬 По всем вопросам: {ADMIN_LINK}")
+    send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n{link}")
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
-        # Даем пользователю время на авторизацию и лайки
         time.sleep(40)
             
         link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
@@ -230,20 +211,20 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         else:
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
             if not has_token:
-                auth_url = f"https://oauth.vk.com/authorize?client_id={CLIENT_ID}&display=page&redirect_uri={REDIRECT_URI}&scope=wall,offline&response_type=code&state={user_id}"
+                # ТУТ ДОБАВЛЕНЫ ПРАВА friends,groups
+                auth_url = f"https://oauth.vk.com/authorize?client_id={CLIENT_ID}&display=page&redirect_uri={REDIRECT_URI}&scope=wall,friends,groups,offline&response_type=code&state={user_id}"
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
-                send_msg(vk, peer_id, "⚠️ Для проверки лайков нужно 1 раз авторизоваться. Нажмите кнопку ниже, разрешите доступ и пришлите ссылку заново:", keyboard=kb)
+                send_msg(vk, peer_id, "⚠️ Для проверки нужно 1 раз авторизоваться. Нажмите кнопку ниже и пришлите ссылку заново:", keyboard=kb)
             else:
-                send_msg(vk, peer_id, f"❌ Проверка не пройдена!\nВы не лайкнули пост:\n{failed_target}\nПопробуйте снова.")
+                send_msg(vk, peer_id, f"❌ Проверка не пройдена!\nВы не выполнили условие для:\n{failed_target}")
             
             db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
     except Exception as e:
-        logger.error(f"[ПРОВЕРКА] Ошибка у {user_id}: {e}")
-        db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+        logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
 
 # =====================================================================
-# ОСНОВНОЙ ОБРАБОТЧИК СООБЩЕНИЙ
+# ОСНОВНОЙ ОБРАБОТЧИК
 # =====================================================================
 def process_message(vk, event):
     try:
@@ -255,23 +236,53 @@ def process_message(vk, event):
         if not text: return
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
-        # Проверка на ссылку
+        # --- АДМИН-КОМАНДЫ ---
+        if str(user_id) == str(ADMIN_ID):
+            if text.lower() == '/admin':
+                help_text = (
+                    "👑 АДМИН-ПАНЕЛЬ\n\n"
+                    "/reset_user [ID] — сбросить токен и заявку пользователя\n"
+                    "/wipe_all — ОЧИСТИТЬ ВСЮ БАЗУ (токены, очереди, VIP)"
+                )
+                send_msg(vk, peer_id, help_text)
+                return
+                
+            if text.lower().startswith('/reset_user'):
+                parts = text.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    target_id = int(parts[1])
+                    db_exec("DELETE FROM user_tokens WHERE user_id = ?", (target_id,))
+                    for c_type in CHATS_CONFIG.values():
+                        db_exec(f"DELETE FROM pending_verify_{c_type} WHERE user_id = ?", (target_id,))
+                        db_exec(f"DELETE FROM queue_{c_type} WHERE user_id = ?", (target_id,))
+                    send_msg(vk, peer_id, f"✅ Пользователь {target_id} удален из авторизованных и очередей.")
+                else:
+                    send_msg(vk, peer_id, "❌ Формат: /reset_user 1234567")
+                return
+
+            if text.lower() == '/wipe_all':
+                db_exec("DELETE FROM user_tokens")
+                for c_type in CHATS_CONFIG.values():
+                    db_exec(f"DELETE FROM pending_verify_{c_type}")
+                    db_exec(f"DELETE FROM queue_{c_type}")
+                    db_exec(f"DELETE FROM vip_{c_type}")
+                send_msg(vk, peer_id, "🧹 ВСЯ БАЗА ДАННЫХ ПОЛНОСТЬЮ ОЧИЩЕНА.")
+                return
+        # --- КОНЕЦ АДМИН-КОМАНД ---
+
         m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
         if chat_type != 'private' and m:
-            # Проверяем, есть ли токен
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
-            
-            # Записываем в базу, что пользователь прислал ссылку
             db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
             
             if not has_token:
-                auth_url = f"https://oauth.vk.com/authorize?client_id={CLIENT_ID}&display=page&redirect_uri={REDIRECT_URI}&scope=wall,offline&response_type=code&state={user_id}"
+                auth_url = f"https://oauth.vk.com/authorize?client_id={CLIENT_ID}&display=page&redirect_uri={REDIRECT_URI}&scope=wall,friends,groups,offline&response_type=code&state={user_id}"
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
                 send_msg(vk, peer_id, "⚠️ Вы первый раз кидаете ссылку. Мне нужно ваше разрешение, чтобы проверять лайки.\n\n1. Нажмите кнопку ниже\n2. Разрешите доступ\n3. Пришлите ссылку еще раз", keyboard=kb)
                 return
 
-            send_msg(vk, peer_id, "⏳ Принято! Проверяю лайки...")
+            send_msg(vk, peer_id, "⏳ Принято! Проверяю...")
             threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
             return
             
