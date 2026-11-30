@@ -26,14 +26,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # =====================================================================
-# НАСТРОЙКИ (ЗАБИРАЕМ ИЗ ПЕРЕМЕННЫХ AMVERA)
+# НАСТРОЙКИ
 # =====================================================================
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-# VK ID (Авторизация)
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
 REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://vkkot-xagen-redandr93.msk1.amvera.tech/callback')
@@ -107,7 +106,7 @@ def send_msg(vk, peer_id, text, keyboard=None):
         logger.error(f"ОШИБКА ОТПРАВКИ: {e}")
 
 # =====================================================================
-# ФУНКЦИИ PKCE (ДЛЯ VK ID)
+# ФУНКЦИИ PKCE И VK ID
 # =====================================================================
 def generate_pkce():
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('utf-8').rstrip('=')
@@ -116,7 +115,6 @@ def generate_pkce():
 
 def get_auth_url(user_id):
     verifier, challenge = generate_pkce()
-    # Сохраняем code_verifier в БД
     db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier) VALUES (?, ?)", (user_id, verifier))
     
     url = (
@@ -132,7 +130,7 @@ def get_auth_url(user_id):
     return url
 
 # =====================================================================
-# ВЕБ-СЕРВЕР FLASK (ДЛЯ ПРИЕМА КОДА АВТОРИЗАЦИИ)
+# ВЕБ-СЕРВЕР FLASK
 # =====================================================================
 app = Flask(__name__)
 
@@ -154,7 +152,6 @@ def callback():
         return "Ошибка: сессия авторизации не найдена", 400
     code_verifier = session[0][0]
 
-    # Обмен кода на токен через VK ID API
     token_url = "https://id.vk.ru/oauth2/auth"
     payload = {
         'grant_type': 'authorization_code',
@@ -172,11 +169,9 @@ def callback():
         
         if 'access_token' in res_data:
             token = res_data['access_token']
-            # Сохраняем токен пользователя в БД
             db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
             db_exec("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
             
-            # Уведомляем пользователя в ВК
             vk_bot = vk_api.VkApi(token=VK_TOKEN).get_api()
             send_msg(vk_bot, user_id, "✅ Авторизация прошла успешно! Теперь я могу проверять твои лайки. Пришли ссылку еще раз.")
             
@@ -190,8 +185,9 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    # Берем порт из переменной окружения (по умолчанию 8080)
-    port = int(os.environ.get('PORT', 80))
+    # ЖЕСТКО ФИКСИРУЕМ ПОРТ 8080
+    port = 8080
+    logger.info("=== ВЕБ-СЕРВЕР ЗАПУЩЕН НА ПОРТУ 8080 ===")
     app.run(host='0.0.0.0', port=port, threaded=True)
 
 # =====================================================================
@@ -206,7 +202,6 @@ def check_like(user_id, owner_id, item_id):
         return res.get('liked', 0) == 1
     except: return False
 
-# Заглушки для остальных проверок
 def check_repost(user_id, owner_id, item_id): return True 
 def check_subscribe(user_id, group_id): return True 
 def check_comment(user_id, owner_id, item_id): return True 
@@ -233,7 +228,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
-        time.sleep(40) # Ждем, чтобы пользователь успел авторизоваться и лайкнуть
+        time.sleep(40)
             
         link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
         if not link_row: return
@@ -286,7 +281,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
 
 # =====================================================================
-# ОСНОВНОЙ ОБРАБОТЧИК СООБЩЕНИЙ
+# ОСНОВНОЙ ОБРАБОТЧИК
 # =====================================================================
 def process_message(vk, event):
     try:
@@ -298,7 +293,6 @@ def process_message(vk, event):
         if not text: return
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
-        # --- АДМИН-КОМАНДЫ ---
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/admin':
                 help_text = (
@@ -333,7 +327,6 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, "🧹 ВСЯ БАЗА ДАННЫХ ПОЛНОСТЬЮ ОЧИЩЕНА.")
                 return
 
-        # --- ОБРАБОТКА ССЫЛОК ---
         m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
         if chat_type != 'private' and m:
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
@@ -357,9 +350,7 @@ def process_message(vk, event):
 # ЗАПУСК
 # =====================================================================
 def main():
-    # Запускаем Flask в отдельном потоке
     threading.Thread(target=run_flask, daemon=True).start()
-    logger.info("=== ВЕБ-СЕРВЕР ЗАПУЩЕН ===")
 
     if VK_TOKEN == 'ТОКЕН_БОТА': 
         logger.error("Токен не указан!")
