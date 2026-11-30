@@ -110,6 +110,15 @@ def get_main_reply_kb():
     kb.add_button('📜 Правила чата', color=VkKeyboardColor.SECONDARY)
     return kb
 
+def get_admin_kb():
+    kb = VkKeyboard(inline=True)
+    kb.add_button('📊 Статистика', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats'}))
+    kb.add_button('➕ Добавить VIP', color=VkKeyboardColor.POSITIVE, payload=json.dumps({'cmd': 'admin_add_help'}))
+    kb.add_line()
+    kb.add_button('🗑️ Удалить VIP', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_help'}))
+    kb.add_button('🧹 Очистить все', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_clear'}))
+    return kb
+
 def get_user_kb(chat_type):
     kb = VkKeyboard(inline=True)
     kb.add_button('📜 Правила', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'rules', 'type': chat_type}))
@@ -160,6 +169,78 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
     finally:
         _VERIFY_IN_PROGRESS.discard(user_id)
 
+def build_stats_message(vk, chat_type, offset=0, show_vip=False):
+    """Формирует текст и клавиатуру для статистики (очередь или VIP)."""
+    chat_name = CHAT_NAMES.get(chat_type, chat_type)
+    kb = VkKeyboard(inline=True)
+    limit = 5
+    
+    if not show_vip:
+        # --- Вывод ОЧЕРЕДИ ---
+        total = db_exec(f"SELECT COUNT(*) FROM queue_{chat_type}", fetch=True)[0][0]
+        items = db_exec(f"SELECT id, user_id, link FROM queue_{chat_type} ORDER BY id ASC LIMIT ? OFFSET ?", (limit, offset), fetch=True)
+        
+        text = f"📊 ОЧЕРЕДЬ ({chat_name})\nВсего в очереди: {total}\n\n"
+        
+        if not items:
+            text += "Очередь пуста."
+            kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
+            return text, kb
+
+        for idx, (q_id, u_id, link) in enumerate(items, start=1):
+            name = get_user_name(vk, u_id)
+            text += f"{offset + idx}. {name}\n🔗 {link}\n\n"
+            # Добавляем кнопку удаления для каждого
+            kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_q', 'id': q_id}))
+            if idx % 2 == 0: kb.add_line()
+            
+        # Кнопки навигации
+        if total > limit:
+            kb.add_line()
+            if offset > 0:
+                kb.add_button('⬅️ Назад', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': max(0, offset - limit), 'vip': 0}))
+            if offset + limit < total:
+                kb.add_button('Вперед ➡️', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': offset + limit, 'vip': 0}))
+        
+        kb.add_line()
+        kb.add_button('💎 VIP-очередь', color=VkKeyboardColor.POSITIVE, payload=json.dumps({'cmd': 'admin_stats', 'offset': 0, 'vip': 1}))
+        kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
+        
+    else:
+        # --- Вывод VIP-ОЧЕРЕДИ ---
+        total = db_exec(f"SELECT COUNT(*) FROM vip_{chat_type}", fetch=True)[0][0]
+        items = db_exec(f"SELECT id, link, expires_at FROM vip_{chat_type} ORDER BY id ASC LIMIT ? OFFSET ?", (limit, offset), fetch=True)
+        
+        text = f"💎 VIP-ОЧЕРЕДЬ ({chat_name})\nВсего VIP-постов: {total}\n\n"
+        
+        if not items:
+            text += "VIP-постов нет."
+            kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
+            return text, kb
+
+        for idx, (v_id, link, exp) in enumerate(items, start=1):
+            if exp == 0:
+                exp_str = "навсегда"
+            else:
+                exp_str = time.strftime("%d.%m.%Y %H:%M", time.localtime(exp))
+            
+            text += f"{offset + idx}. {link}\n⏳ До: {exp_str}\n\n"
+            kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_v', 'id': v_id}))
+            if idx % 2 == 0: kb.add_line()
+            
+        if total > limit:
+            kb.add_line()
+            if offset > 0:
+                kb.add_button('⬅️ Назад', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': max(0, offset - limit), 'vip': 1}))
+            if offset + limit < total:
+                kb.add_button('Вперед ➡️', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': offset + limit, 'vip': 1}))
+                
+        kb.add_line()
+        kb.add_button('📋 Обычная очередь', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': 0, 'vip': 0}))
+        kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
+
+    return text, kb
+
 def handle_message_event(vk, event):
     payload = event.obj.payload
     if isinstance(payload, str):
@@ -174,9 +255,57 @@ def handle_message_event(vk, event):
     except Exception:
         pass
 
-    if payload.get('cmd') == 'rules':
+    cmd = payload.get('cmd')
+    peer_id = event.obj.peer_id
+    chat_type = CHATS_CONFIG.get(peer_id, 'private')
+    chat_name = CHAT_NAMES.get(chat_type, 'Личные сообщения')
+
+    if cmd == 'rules':
         c_type = payload.get('type')
-        send_rules(vk, event.obj.peer_id, c_type)
+        send_rules(vk, peer_id, c_type)
+        
+    elif cmd == 'admin_back':
+        help_text = (
+            f"👑 АДМИН-ПАНЕЛЬ (чат: {chat_name})\n\n"
+            "Выберите действие на клавиатуре ниже или используйте команды:\n"
+            "/addvip ССЫЛКА [дней] — добавить VIP\n"
+            "/clearvip — удалить все VIP"
+        )
+        send_msg(vk, peer_id, help_text, keyboard=get_admin_kb())
+
+    elif cmd == 'admin_stats':
+        offset = payload.get('offset', 0)
+        show_vip = payload.get('vip', 0)
+        text, kb = build_stats_message(vk, chat_type, offset, bool(show_vip))
+        send_msg(vk, peer_id, text, keyboard=kb)
+
+    elif cmd == 'admin_del_q':
+        q_id = payload.get('id')
+        db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (q_id,))
+        send_msg(vk, peer_id, f"✅ Ссылка удалена из очереди.")
+        # Обновляем статистику
+        text, kb = build_stats_message(vk, chat_type, 0, False)
+        send_msg(vk, peer_id, text, keyboard=kb)
+
+    elif cmd == 'admin_del_v':
+        v_id = payload.get('id')
+        db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (v_id,))
+        send_msg(vk, peer_id, f"✅ VIP-пост удален.")
+        # Обновляем статистику (показываем VIP)
+        text, kb = build_stats_message(vk, chat_type, 0, True)
+        send_msg(vk, peer_id, text, keyboard=kb)
+
+    elif cmd == 'admin_add_help':
+        text = "➕ Чтобы добавить VIP, напишите в чат команду:\n/addvip ССЫЛКА [дней]\n\nПример:\n/addvip https://vk.com/wall-123_456 7\n(0 дней = навсегда)"
+        send_msg(vk, peer_id, text)
+        
+    elif cmd == 'admin_del_help':
+        text = "🗑️ Чтобы удалить VIP, нажмите на кнопку Статистика и выберите VIP-очередь, там будут кнопки удаления."
+        send_msg(vk, peer_id, text)
+        
+    elif cmd == 'admin_clear':
+        db_exec(f"DELETE FROM vip_{chat_type}")
+        send_msg(vk, peer_id, f"🧹 Все VIP чата {chat_name} успешно удалены.")
 
 def get_rules_text(chat_type):
     chat_name = CHAT_NAMES.get(chat_type, chat_type)
@@ -210,24 +339,23 @@ def process_message(vk, event):
         
         if not text: return
         
-        # Очистка от тегов чата (@club...) 
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
         
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
         # =========================================================
-        # АДМИН-КОМАНДЫ (ВЫНЕСЕНЫ В САМЫЙ ВЕРХ ДЛЯ НАДЕЖНОСТИ)
+        # АДМИН-КОМАНДЫ
         # =========================================================
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/admin':
                 help_text = (
                     f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
-                    "/addvip ССЫЛКА [дней] — добавить VIP (0 - навсегда)\n"
-                    "/clearvip — удалить все VIP\n\n"
-                    "Пример: /addvip https://vk.com/wall-123_456 7"
+                    "Выберите действие на клавиатуре ниже или используйте команды:\n"
+                    "/addvip ССЫЛКА [дней] — добавить VIP\n"
+                    "/clearvip — удалить все VIP"
                 )
-                send_msg(vk, peer_id, help_text, keyboard=get_main_reply_kb())
+                send_msg(vk, peer_id, help_text, keyboard=get_admin_kb())
                 return
 
             if text.lower().startswith('/addvip '):
