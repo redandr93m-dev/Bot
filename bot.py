@@ -170,13 +170,11 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         _VERIFY_IN_PROGRESS.discard(user_id)
 
 def build_stats_message(vk, chat_type, offset=0, show_vip=False):
-    """Формирует текст и клавиатуру для статистики (очередь или VIP)."""
     chat_name = CHAT_NAMES.get(chat_type, chat_type)
     kb = VkKeyboard(inline=True)
     limit = 5
     
     if not show_vip:
-        # --- Вывод ОЧЕРЕДИ ---
         total = db_exec(f"SELECT COUNT(*) FROM queue_{chat_type}", fetch=True)[0][0]
         items = db_exec(f"SELECT id, user_id, link FROM queue_{chat_type} ORDER BY id ASC LIMIT ? OFFSET ?", (limit, offset), fetch=True)
         
@@ -190,11 +188,9 @@ def build_stats_message(vk, chat_type, offset=0, show_vip=False):
         for idx, (q_id, u_id, link) in enumerate(items, start=1):
             name = get_user_name(vk, u_id)
             text += f"{offset + idx}. {name}\n🔗 {link}\n\n"
-            # Добавляем кнопку удаления для каждого
             kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_q', 'id': q_id}))
             if idx % 2 == 0: kb.add_line()
             
-        # Кнопки навигации
         if total > limit:
             kb.add_line()
             if offset > 0:
@@ -207,7 +203,6 @@ def build_stats_message(vk, chat_type, offset=0, show_vip=False):
         kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
         
     else:
-        # --- Вывод VIP-ОЧЕРЕДИ ---
         total = db_exec(f"SELECT COUNT(*) FROM vip_{chat_type}", fetch=True)[0][0]
         items = db_exec(f"SELECT id, link, expires_at FROM vip_{chat_type} ORDER BY id ASC LIMIT ? OFFSET ?", (limit, offset), fetch=True)
         
@@ -260,11 +255,12 @@ def handle_message_event(vk, event):
     chat_type = CHATS_CONFIG.get(peer_id, 'private')
     chat_name = CHAT_NAMES.get(chat_type, 'Личные сообщения')
 
+    # Обработка как новых, так и старых команд (защита от старых кнопок)
     if cmd == 'rules':
         c_type = payload.get('type')
         send_rules(vk, peer_id, c_type)
         
-    elif cmd == 'admin_back':
+    elif cmd in ['admin_back', 'admin_panel']:
         help_text = (
             f"👑 АДМИН-ПАНЕЛЬ (чат: {chat_name})\n\n"
             "Выберите действие на клавиатуре ниже или используйте команды:\n"
@@ -273,7 +269,7 @@ def handle_message_event(vk, event):
         )
         send_msg(vk, peer_id, help_text, keyboard=get_admin_kb())
 
-    elif cmd == 'admin_stats':
+    elif cmd in ['admin_stats', 'stats']: # 'stats' — это старое название кнопки
         offset = payload.get('offset', 0)
         show_vip = payload.get('vip', 0)
         text, kb = build_stats_message(vk, chat_type, offset, bool(show_vip))
@@ -283,7 +279,6 @@ def handle_message_event(vk, event):
         q_id = payload.get('id')
         db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (q_id,))
         send_msg(vk, peer_id, f"✅ Ссылка удалена из очереди.")
-        # Обновляем статистику
         text, kb = build_stats_message(vk, chat_type, 0, False)
         send_msg(vk, peer_id, text, keyboard=kb)
 
@@ -291,19 +286,18 @@ def handle_message_event(vk, event):
         v_id = payload.get('id')
         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (v_id,))
         send_msg(vk, peer_id, f"✅ VIP-пост удален.")
-        # Обновляем статистику (показываем VIP)
         text, kb = build_stats_message(vk, chat_type, 0, True)
         send_msg(vk, peer_id, text, keyboard=kb)
 
-    elif cmd == 'admin_add_help':
+    elif cmd in ['admin_add_help', 'addvip_help']: # Защита от старых кнопок
         text = "➕ Чтобы добавить VIP, напишите в чат команду:\n/addvip ССЫЛКА [дней]\n\nПример:\n/addvip https://vk.com/wall-123_456 7\n(0 дней = навсегда)"
         send_msg(vk, peer_id, text)
         
-    elif cmd == 'admin_del_help':
+    elif cmd in ['admin_del_help', 'delvip_help']: # Защита от старых кнопок
         text = "🗑️ Чтобы удалить VIP, нажмите на кнопку Статистика и выберите VIP-очередь, там будут кнопки удаления."
         send_msg(vk, peer_id, text)
         
-    elif cmd == 'admin_clear':
+    elif cmd in ['admin_clear', 'clearvip']: # Защита от старых кнопок
         db_exec(f"DELETE FROM vip_{chat_type}")
         send_msg(vk, peer_id, f"🧹 Все VIP чата {chat_name} успешно удалены.")
 
