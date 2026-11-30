@@ -132,7 +132,6 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
     kb = get_user_kb(chat_type)
     chat_name = CHAT_NAMES.get(chat_type, chat_type)
     
-    # Красивый текст с обращением к админу
     text = (
         f"✅ {user_name}, всё выполнено!\n"
         f"⏳ Ждём вас через 5 публикаций.\n\n"
@@ -235,9 +234,8 @@ def process_message(vk, event):
                 return
 
         # --- КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ ---
-        # Добавил проверку текста без эмодзи, чтобы бот 100% понимал кнопки
         clean_text = text.replace('💬', '').replace('💎', '').replace('📜', '').strip().lower()
-        clean_text = re.sub(r'\s+', ' ', clean_text) # убираем лишние пробелы
+        clean_text = re.sub(r'\s+', ' ', clean_text)
 
         if 'наши чаты' in clean_text:
             kb = VkKeyboard(inline=True)
@@ -273,9 +271,14 @@ def process_message(vk, event):
 
         # --- ОТПРАВКА ССЫЛКИ ПОЛЬЗОВАТЕЛЕМ ---
         if chat_type != 'private':
+            # 1. Ищем стандартные ссылки (wall, club и т.д.)
             m = re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', text)
             
+            # 2. Если не нашли, ищем короткие ссылки (vk.com/название или vk.ru/название)
+            short_link_match = re.search(r'vk\.(?:com|ru)/([a-zA-Z0-9_]+)', text)
+            
             if m:
+                # Обработка стандартной ссылки с ID
                 if user_id in _VERIFY_IN_PROGRESS:
                     send_msg(vk, peer_id, "⏳ Подождите, ваша предыдущая ссылка еще проверяется.")
                     return
@@ -284,12 +287,24 @@ def process_message(vk, event):
                 item = int(m.group(3)) if m.group(3) else 0
                 
                 db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, owner, item))
-                
                 send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
-                
                 _VERIFY_IN_PROGRESS.add(user_id)
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
                 return
+                
+            elif short_link_match and short_link_match.group(1).lower() not in ['wall', 'video', 'clip', 'club', 'public', 'id']:
+                # Обработка коротких красивых ссылок (vk.com/orleanblog)
+                if user_id in _VERIFY_IN_PROGRESS:
+                    send_msg(vk, peer_id, "⏳ Подождите, ваша предыдущая ссылка еще проверяется.")
+                    return
+                
+                # Ставим owner_id = 0 и item_id = 0, так как у нас нет цифрового ID (в тесте сойдет)
+                db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, 0, 0))
+                send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
+                _VERIFY_IN_PROGRESS.add(user_id)
+                threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
+                return
+                
             else:
                 if 'vk.com' in text or 'vk.ru' in text:
                     send_msg(vk, peer_id, "❌ Не удалось распознать ссылку. Пришлите ссылку на пост (wall), видео (video) или группу (club).")
