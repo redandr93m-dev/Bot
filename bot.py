@@ -10,6 +10,7 @@ import logging
 import secrets
 import hashlib
 import base64
+import requests
 from flask import Flask, request
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
@@ -32,10 +33,10 @@ GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-# НОВЫЕ НАСТРОЙКИ VK ID
+# НАСТРОЙКИ ДЛЯ АВТОРИЗАЦИИ
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
-REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://run-vkbot-xagen.amvera.io/callback')
+REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://vkkot-xagen-redandr93.msk1.amvera.tech/callback')
 
 CHAT_NAMES = {
     'like': 'Лайки 15/5 |Хаген',
@@ -73,9 +74,8 @@ def init_db():
         c = conn.cursor()
         c.execute('''CREATE TABLE IF NOT EXISTS user_tokens 
                      (user_id INTEGER PRIMARY KEY, access_token TEXT)''')
-        # Таблица для хранения code_verifier
         c.execute('''CREATE TABLE IF NOT EXISTS auth_sessions 
-                     (user_id INTEGER PRIMARY KEY, code_verifier TEXT, device_id TEXT)''')
+                     (user_id INTEGER PRIMARY KEY, code_verifier TEXT)''')
         for chat_type in CHATS_CONFIG.values():
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
@@ -110,24 +110,20 @@ def send_msg(vk, peer_id, text, keyboard=None):
 # ФУНКЦИИ PKCE И VK ID
 # =====================================================================
 def generate_pkce():
-    # Генерируем случайную строку (code_verifier)
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('utf-8').rstrip('=')
-    # Делаем хеш (code_challenge)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('utf-8')).digest()).decode('utf-8').rstrip('=')
     return verifier, challenge
 
 def get_auth_url(user_id):
     verifier, challenge = generate_pkce()
-    # Сохраняем verifier в базу, чтобы потом использовать в callback
     db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier) VALUES (?, ?)", (user_id, verifier))
     
-    # Формируем ссылку по новым стандартам VK ID
     url = (
         f"https://id.vk.ru/authorize?"
         f"response_type=code&"
         f"client_id={CLIENT_ID}&"
         f"redirect_uri={REDIRECT_URI}&"
-        f"scope=wall,friends,groups,offline&"
+        f"scope=wall,offline&"
         f"state={user_id}&"
         f"code_challenge={challenge}&"
         f"code_challenge_method=S256"
@@ -135,7 +131,7 @@ def get_auth_url(user_id):
     return url
 
 # =====================================================================
-# ФУНКЦИИ ПРОВЕРКИ (БЕЗ ИЗМЕНЕНИЙ)
+# ФУНКЦИИ ПРОВЕРКИ
 # =====================================================================
 def check_like(user_id, owner_id, item_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
@@ -152,7 +148,7 @@ def check_comment(user_id, owner_id, item_id): return True
 def check_friend(user_id, target_id): return True 
 
 # =====================================================================
-# ВЕБ-СЕРВЕР ДЛЯ АВТОРИЗАЦИИ (FLASK) - ОБНОВЛЕН
+# ВЕБ-СЕРВЕР ДЛЯ АВТОРИЗАЦИИ (FLASK)
 # =====================================================================
 app = Flask(__name__)
 
@@ -160,19 +156,16 @@ app = Flask(__name__)
 def callback():
     code = request.args.get('code')
     user_id = request.args.get('state')
-    device_id = request.args.get('device_id') # VK ID теперь присылает device_id
+    device_id = request.args.get('device_id')
     
     if not code or not user_id:
         return "Ошибка: нет кода или ID пользователя", 400
         
-    # Достаем сохраненный code_verifier
     session = db_exec("SELECT code_verifier FROM auth_sessions WHERE user_id = ?", (user_id,), fetch=True)
     if not session:
         return "Ошибка: сессия авторизации не найдена", 400
     code_verifier = session[0][0]
 
-    # Меняем код на токен через новый API VK ID
-    import requests
     token_url = "https://id.vk.ru/oauth2/auth"
     payload = {
         'grant_type': 'authorization_code',
@@ -210,7 +203,7 @@ def run_flask():
     app.run(host='0.0.0.0', port=port)
 
 # =====================================================================
-# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ (БЕЗ ИЗМЕНЕНИЙ)
+# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
@@ -283,7 +276,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
 
 # =====================================================================
-# ОСНОВНОЙ ОБРАБОТЧИК (БЕЗ ИЗМЕНЕНИЙ)
+# ОСНОВНОЙ ОБРАБОТЧИК
 # =====================================================================
 def process_message(vk, event):
     try:
@@ -295,6 +288,7 @@ def process_message(vk, event):
         if not text: return
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
+        # --- АДМИН-КОМАНДЫ ---
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/admin':
                 help_text = (
@@ -310,6 +304,7 @@ def process_message(vk, event):
                 if len(parts) == 2 and parts[1].isdigit():
                     target_id = int(parts[1])
                     db_exec("DELETE FROM user_tokens WHERE user_id = ?", (target_id,))
+                    db_exec("DELETE FROM auth_sessions WHERE user_id = ?", (target_id,))
                     for c_type in CHATS_CONFIG.values():
                         db_exec(f"DELETE FROM pending_verify_{c_type} WHERE user_id = ?", (target_id,))
                         db_exec(f"DELETE FROM queue_{c_type} WHERE user_id = ?", (target_id,))
@@ -327,6 +322,7 @@ def process_message(vk, event):
                     db_exec(f"DELETE FROM vip_{c_type}")
                 send_msg(vk, peer_id, "🧹 ВСЯ БАЗА ДАННЫХ ПОЛНОСТЬЮ ОЧИЩЕНА.")
                 return
+        # --- КОНЕЦ АДМИН-КОМАНД ---
 
         m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
         if chat_type != 'private' and m:
