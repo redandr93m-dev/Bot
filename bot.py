@@ -195,22 +195,21 @@ def build_stats_message(vk, chat_type, offset=0, show_vip=False):
         
         if not items:
             text += "Очередь пуста."
-            kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
-            return text, kb
-
-        for idx, (q_id, u_id, link) in enumerate(items, start=1):
-            name = get_user_name(vk, u_id)
-            text += f"{offset + idx}. {name}\n🔗 {link}\n\n"
-            kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_q', 'id': q_id}))
-            if idx % 2 == 0: kb.add_line()
-            
-        if total > limit:
-            kb.add_line()
-            if offset > 0:
-                kb.add_button('⬅️ Назад', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': max(0, offset - limit), 'vip': 0}))
-            if offset + limit < total:
-                kb.add_button('Вперед ➡️', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': offset + limit, 'vip': 0}))
+        else:
+            for idx, (q_id, u_id, link) in enumerate(items, start=1):
+                name = get_user_name(vk, u_id)
+                text += f"{offset + idx}. {name}\n🔗 {link}\n\n"
+                kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_q', 'id': q_id}))
+                if idx % 2 == 0: kb.add_line()
+                
+            if total > limit:
+                kb.add_line()
+                if offset > 0:
+                    kb.add_button('⬅️ Назад', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': max(0, offset - limit), 'vip': 0}))
+                if offset + limit < total:
+                    kb.add_button('Вперед ➡️', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': offset + limit, 'vip': 0}))
         
+        # Кнопки внизу (VIP-очередь и Назад)
         kb.add_line()
         kb.add_button('💎 VIP-очередь', color=VkKeyboardColor.POSITIVE, payload=json.dumps({'cmd': 'admin_stats', 'offset': 0, 'vip': 1}))
         kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
@@ -223,26 +222,25 @@ def build_stats_message(vk, chat_type, offset=0, show_vip=False):
         
         if not items:
             text += "VIP-постов нет."
-            kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
-            return text, kb
-
-        for idx, (v_id, link, exp) in enumerate(items, start=1):
-            if exp == 0:
-                exp_str = "навсегда"
-            else:
-                exp_str = time.strftime("%d.%m.%Y %H:%M", time.localtime(exp))
-            
-            text += f"{offset + idx}. {link}\n⏳ До: {exp_str}\n\n"
-            kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_v', 'id': v_id}))
-            if idx % 2 == 0: kb.add_line()
-            
-        if total > limit:
-            kb.add_line()
-            if offset > 0:
-                kb.add_button('⬅️ Назад', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': max(0, offset - limit), 'vip': 1}))
-            if offset + limit < total:
-                kb.add_button('Вперед ➡️', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': offset + limit, 'vip': 1}))
+        else:
+            for idx, (v_id, link, exp) in enumerate(items, start=1):
+                if exp == 0:
+                    exp_str = "навсегда"
+                else:
+                    exp_str = time.strftime("%d.%m.%Y %H:%M", time.localtime(exp))
                 
+                text += f"{offset + idx}. {link}\n⏳ До: {exp_str}\n\n"
+                kb.add_button(f'❌ Удалить {offset + idx}', color=VkKeyboardColor.NEGATIVE, payload=json.dumps({'cmd': 'admin_del_v', 'id': v_id}))
+                if idx % 2 == 0: kb.add_line()
+                
+            if total > limit:
+                kb.add_line()
+                if offset > 0:
+                    kb.add_button('⬅️ Назад', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': max(0, offset - limit), 'vip': 1}))
+                if offset + limit < total:
+                    kb.add_button('Вперед ➡️', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': offset + limit, 'vip': 1}))
+                    
+        # Кнопки внизу (Обычная очередь и Назад)
         kb.add_line()
         kb.add_button('📋 Обычная очередь', color=VkKeyboardColor.PRIMARY, payload=json.dumps({'cmd': 'admin_stats', 'offset': 0, 'vip': 0}))
         kb.add_button('🔙 К админке', color=VkKeyboardColor.SECONDARY, payload=json.dumps({'cmd': 'admin_back'}))
@@ -274,7 +272,7 @@ def handle_message_event(vk, event):
         c_type = payload.get('type')
         send_rules(vk, peer_id, c_type)
         
-    elif cmd in ['admin_back', 'admin_panel', 'admin_stats_text']:
+    elif cmd in ['admin_back', 'admin_panel']:
         help_text = (
             f"👑 АДМИН-ПАНЕЛЬ (чат: {chat_name})\n\n"
             "Выберите действие на клавиатуре ниже или используйте команды:\n"
@@ -359,16 +357,42 @@ def process_message(vk, event):
         logger.info(f"[СООБЩЕНИЕ] От {user_id} в {chat_type}: '{text}'")
 
         # =========================================================
-        # АДМИН-КОМАНДЫ
+        # АДМИН-КОМАНДЫ И ОБРАБОТКА ИНЛАЙН-КНОПОК (ЧЕРЕЗ ТЕКСТ)
         # =========================================================
         if str(user_id) == str(ADMIN_ID):
             
-            # --- ИСПРАВЛЕНИЕ: Текстовая кнопка "Статистика" ---
             clean_text = text.replace('📊', '').replace('Статистика', '').strip().lower()
-            if clean_text == '' and 'статистика' in text.lower():
+            if 'статистика' in text.lower():
                 logger.info(f"[АДМИН] Нажата текстовая кнопка Статистика")
                 text_out, kb = build_stats_message(vk, chat_type, 0, False)
                 send_msg(vk, peer_id, text_out, keyboard=kb)
+                return
+            
+            # Если ВК отправил текст инлайн-кнопки вместо payload
+            if 'к админке' in text.lower() or 'админ-панель' in text.lower():
+                help_text = (
+                    f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
+                    "Выберите действие на клавиатуре ниже или используйте команды:\n"
+                    "/addvip ССЫЛКА [дней] — добавить VIP\n"
+                    "/clearvip — удалить все VIP"
+                )
+                send_msg(vk, peer_id, help_text, keyboard=get_admin_kb())
+                return
+                
+            if 'добавить vip' in text.lower():
+                text_out = "➕ Чтобы добавить VIP, напишите в чат команду:\n/addvip ССЫЛКА [дней]\n\nПример:\n/addvip https://vk.com/wall-123_456 7\n(0 дней = навсегда)"
+                send_msg(vk, peer_id, text_out)
+                return
+
+            if 'удалить vip' in text.lower():
+                text_out = "🗑️ Чтобы удалить VIP, нажмите на кнопку Статистика и выберите VIP-очередь, там будут кнопки удаления."
+                send_msg(vk, peer_id, text_out)
+                return
+
+            if 'очистить все' in text.lower():
+                db_exec(f"DELETE FROM vip_{chat_type}")
+                logger.info(f"[ОЧИСТКА] Все VIP удалены в {chat_type}")
+                send_msg(vk, peer_id, f"🧹 Все VIP чата {CHAT_NAMES.get(chat_type)} успешно удалены.")
                 return
 
             if text.lower() == '/admin':
