@@ -11,19 +11,22 @@ import secrets
 import hashlib
 import base64
 import requests
+import sys
 from flask import Flask, request
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
 # =====================================================================
-# НАСТРОЙКА ЛОГИРОВАНИЯ
+# НАСТРОЙКА ЛОГИРОВАНИЯ (ВЫВОДИМ В КОНСОЛЬ, ЧТОБЫ ВИДЕТЬ В AMVERA)
 # =====================================================================
 logging.basicConfig(
     level=logging.INFO,
     format='[%(asctime)s] %(levelname)s: %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
+    datefmt='%Y-%m-%d %H:%M:%S',
+    stream=sys.stdout  # Явно указываем вывод в консоль
 )
 logger = logging.getLogger(__name__)
+logger.info("--- ИНИЦИАЛИЗАЦИЯ ПРОГРАММЫ ---")
 
 # =====================================================================
 # НАСТРОЙКИ
@@ -68,6 +71,7 @@ DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 DB_LOCK = threading.Lock()
 
 def init_db():
+    logger.info("--- ПРОВЕРКА БАЗЫ ДАННЫХ ---")
     with DB_LOCK:
         conn = sqlite3.connect(DB_PATH, timeout=10)
         c = conn.cursor()
@@ -140,6 +144,7 @@ def index():
 
 @app.route('/callback')
 def callback():
+    logger.info("=== ПОЛУЧЕН ЗАПРОС НА /CALLBACK ===")
     code = request.args.get('code')
     user_id = request.args.get('state')
     device_id = request.args.get('device_id')
@@ -185,10 +190,12 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    # ЖЕСТКО ФИКСИРУЕМ ПОРТ 8080
     port = 8080
-    logger.info("=== ВЕБ-СЕРВЕР ЗАПУЩЕН НА ПОРТУ 8080 ===")
-    app.run(host='0.0.0.0', port=port, threaded=True)
+    logger.info(f"=== ВЕБ-СЕРВЕР FLASK ЗАПУСКАЕТСЯ НА ПОРТУ {port} ===")
+    try:
+        app.run(host='0.0.0.0', port=port, threaded=True)
+    except Exception as e:
+        logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА FLASK: {e}")
 
 # =====================================================================
 # ПРОВЕРКИ
@@ -229,11 +236,9 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
         time.sleep(40)
-            
         link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
         if not link_row: return
         user_link = link_row[0][0]
-        
         queue_items = db_exec(f"SELECT link FROM queue_{chat_type}", fetch=True)
         if not queue_items:
             add_to_queue(vk, peer_id, chat_type, user_id, user_link)
@@ -350,24 +355,30 @@ def process_message(vk, event):
 # ЗАПУСК
 # =====================================================================
 def main():
-    threading.Thread(target=run_flask, daemon=True).start()
+    logger.info("--- СТАРТ ФУНКЦИИ MAIN ---")
+    
+    # Запускаем Flask
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
 
     if VK_TOKEN == 'ТОКЕН_БОТА': 
-        logger.error("Токен не указан!")
+        logger.error("❌ Токен бота не указан в переменных!")
         return
         
+    logger.info("--- ПОПЫТКА ПОДКЛЮЧЕНИЯ К ВК (LONGPOLL) ---")
     vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
     vk = vk_session.get_api()
     
     while True:
         try:
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
-            logger.info("=== БОТ ЗАПУЩЕН ===")
+            logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ ===")
             for event in longpoll.listen():
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     process_message(vk, event)
         except Exception as e:
-            logger.error(f"ОШИБКА LONGPOLL: {e}. Ждем 5 сек...")
+            logger.error(f"❌ ОШИБКА LONGPOLL: {e}")
+            logger.info("Ждем 5 секунд и пробуем снова...")
             time.sleep(5)
 
 if __name__ == '__main__':
