@@ -15,14 +15,14 @@ from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
-ADMIN_LINK = "https://vk.ru/id1120837312"
+ADMIN_LINK = "https://vk.com/id1120837312"
 
 FAKE_CHECK = True 
 
 CHAT_NAMES = {
-    'like': 'Лайки | Хаген',
-    'repost': 'Репосты | Хаген',
-    'comment': 'Комментарии | Хаген',
+    'like': 'Лайки 15/5 |Хаген',
+    'repost': 'Репосты 15/5| Хаген',
+    'comment': 'Комментарии 15/5| Хаген',
     'subscribe': 'Подписки 15/5| Хаген'
 }
 
@@ -137,9 +137,8 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
         f"⏳ Ждём вас через 5 публикаций.\n\n"
         f"👇 Ваша ссылка добавлена в чат ({chat_name}):\n"
         f"{link}\n\n"
-        f"💬 По всем вопросам обращайтесь к админу:\n"
-        f"{ADMIN_LINK}\n\n"
-        f"💎 Хотите получать больше просмотров? Закажите VIP!"
+        f"💎 Хотите получать больше просмотров? Закажите VIP!\n"
+        f"💬 По всем вопросам: {ADMIN_LINK}"
     )
     send_msg(vk, peer_id, text, keyboard=kb)
 
@@ -177,22 +176,27 @@ def handle_message_event(vk, event):
 
     if payload.get('cmd') == 'rules':
         c_type = payload.get('type')
-        chat_name = CHAT_NAMES.get(c_type, c_type)
-        rules_text = (
-            f"📜 ПРАВИЛА ЧАТА {chat_name.upper()}\n\n"
-            f"👋 Добро пожаловать! Здесь мы помогаем друг другу.\n\n"
-            f"📌 КАК ЭТО РАБОТАЕТ:\n"
-            f"1️⃣ Добавьте админа в друзья: {ADMIN_LINK}\n"
-            f"2️⃣ Выполните задание (лайк/репост/подписку).\n"
-            f"3️⃣ Отправьте ссылку на ваш пост/группу в чат.\n"
-            f"4️⃣ Бот добавит вас в очередь и покажет другим участникам.\n\n"
-            f"⏱️ ОТРАБОТКА:\n"
-            f"Вам нужно выполнить 5 заданий других участников, чтобы ваша ссылка вышла из очереди.\n\n"
-            f"🎁 БОНУСЫ:\n"
-            f"Пригласите 10 друзей и получите VIP на 1 день бесплатно!\n\n"
-            f"💎 Хотите вне очереди? Закажите VIP у админа: {ADMIN_LINK}"
-        )
-        send_msg(vk, event.obj.peer_id, rules_text)
+        send_rules(vk, event.obj.peer_id, c_type)
+
+def get_rules_text(chat_type):
+    chat_name = CHAT_NAMES.get(chat_type, chat_type)
+    return (
+        f"📜 ПРАВИЛА ЧАТА «{chat_name}»\n\n"
+        f"👋 Здесь мы друг другу ставим лайки на посты.\n"
+        f"Участие в ленте чата — Бесплатное ✌️\n\n"
+        f"🤝 Взамен мы просим поставить лайки на обязательные VIP-посты.\n\n"
+        f"📈 От количества лайков на Ваших постах зависит охват поста и показы его в 'Умной' ленте новостей, и как следствие — популярность и активность под постом.\n\n"
+        f"📌 ПРАВИЛА:\n"
+        f"• Работаем 15 через 5 + отработка VIP.\n"
+        f"• В чате работает бот и контролирует все процессы.\n\n"
+        f"💎 По услуге VIP писать в личку админу:\n"
+        f"{ADMIN_LINK}"
+    )
+
+def send_rules(vk, peer_id, chat_type, with_keyboard=True):
+    text = get_rules_text(chat_type)
+    kb = get_main_reply_kb() if with_keyboard else None
+    send_msg(vk, peer_id, text, keyboard=kb)
 
 # =====================================================================
 # ОСНОВНОЙ ОБРАБОТЧИК
@@ -210,7 +214,6 @@ def process_message(vk, event):
         text = re.sub(r'^@club\d+\s*', '', text).strip()
         
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
-        chat_name = CHAT_NAMES.get(chat_type, 'Личные сообщения')
 
         # --- КОМАНДЫ АДМИНА ---
         if str(user_id) == str(ADMIN_ID):
@@ -230,7 +233,7 @@ def process_message(vk, event):
                         table_v = f"vip_{chat_type}"
                         db_exec(f"INSERT INTO {table_v} (link, type, owner_id, item_id, expires_at) VALUES (?, ?, ?, ?, ?)", 
                                 (link, chat_type, owner, item, expires))
-                        send_msg(vk, peer_id, f"✅ VIP добавлен в чат {chat_name} на {days} дн. (0 = навсегда)", keyboard=get_main_reply_kb())
+                        send_msg(vk, peer_id, f"✅ VIP добавлен в чат {CHAT_NAMES.get(chat_type)} на {days} дн. (0 = навсегда)", keyboard=get_main_reply_kb())
                     else:
                         send_msg(vk, peer_id, "❌ Неверный формат ссылки. Пример: /addvip https://vk.com/wall-123_456 0", keyboard=get_main_reply_kb())
                 else:
@@ -239,7 +242,17 @@ def process_message(vk, event):
             
             elif text.lower() == '/clearvip':
                 db_exec(f"DELETE FROM vip_{chat_type}")
-                send_msg(vk, peer_id, f"🧹 Все VIP чата {chat_name} удалены.", keyboard=get_main_reply_kb())
+                send_msg(vk, peer_id, f"🧹 Все VIP чата {CHAT_NAMES.get(chat_type)} удалены.", keyboard=get_main_reply_kb())
+                return
+
+            elif text.lower() == '/admin':
+                help_text = (
+                    f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
+                    "/addvip ССЫЛКА [дней] — добавить VIP (0 - навсегда)\n"
+                    "/clearvip — удалить все VIP\n\n"
+                    "Пример: /addvip https://vk.com/wall-123_456 7"
+                )
+                send_msg(vk, peer_id, help_text, keyboard=get_main_reply_kb())
                 return
 
         # --- КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ ---
@@ -259,31 +272,7 @@ def process_message(vk, event):
             return
 
         elif 'правила' in clean_text or '/start' in clean_text:
-            rules_text = (
-                f"📜 ПРАВИЛА ЧАТА {chat_name.upper()}\n\n"
-                f"👋 Добро пожаловать! Здесь мы помогаем друг другу.\n\n"
-                f"📌 КАК ЭТО РАБОТАЕТ:\n"
-                f"1️⃣ Добавьте админа в друзья: {ADMIN_LINK}\n"
-                f"2️⃣ Выполните задание (лайк/репост/подписку).\n"
-                f"3️⃣ Отправьте ссылку на ваш пост/группу в чат.\n"
-                f"4️⃣ Бот добавит вас в очередь и покажет другим участникам.\n\n"
-                f"⏱️ ОТРАБОТКА:\n"
-                f"Вам нужно выполнить 5 заданий других участников, чтобы ваша ссылка вышла из очереди.\n\n"
-                f"🎁 БОНУСЫ:\n"
-                f"Пригласите 10 друзей и получите VIP на 1 день бесплатно!\n\n"
-                f"💎 Хотите вне очереди? Закажите VIP у админа: {ADMIN_LINK}"
-            )
-            send_msg(vk, peer_id, rules_text, keyboard=get_main_reply_kb())
-            return
-
-        elif text.lower() == '/admin':
-            help_text = (
-                f"👑 АДМИН-ПАНЕЛЬ (чат: {chat_name})\n\n"
-                "/addvip ССЫЛКА [дней] — добавить VIP (0 - навсегда)\n"
-                "/clearvip — удалить все VIP\n\n"
-                "Пример: /addvip https://vk.com/wall-123_456 7"
-            )
-            send_msg(vk, peer_id, help_text, keyboard=get_main_reply_kb())
+            send_rules(vk, peer_id, chat_type)
             return
 
         # --- ОТПРАВКА ССЫЛКИ ПОЛЬЗОВАТЕЛЕМ ---
