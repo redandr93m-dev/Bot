@@ -191,7 +191,7 @@ def callback():
 
 def run_flask():
     # Берем порт из переменной окружения (по умолчанию 8080)
-    port = int(os.environ.get('PORT', 8080))
+    port = int(os.environ.get('PORT', 80))
     app.run(host='0.0.0.0', port=port, threaded=True)
 
 # =====================================================================
