@@ -9,4 +9,4 @@ build:
 
 run:
   scriptName: bot.py
-  containerPort: 80
+  containerPort: 8080
