@@ -15,6 +15,7 @@ from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
+ADMIN_LINK = "https://vk.ru/id1120837312"
 
 FAKE_CHECK = True 
 
@@ -64,7 +65,6 @@ def init_db():
     print("=== БАЗА ДАННЫХ ГОТОВА ===", flush=True)
 
 init_db()
-# Очищаем зависшие проверки при перезапуске бота
 _VERIFY_IN_PROGRESS.clear()
 
 def db_exec(query, params=(), fetch=False):
@@ -132,12 +132,19 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
     kb = get_user_kb(chat_type)
     chat_name = CHAT_NAMES.get(chat_type, chat_type)
     
-    text = f"✅ {user_name}, всё выполнено!\n⏳ Ждём вас через 5 публикаций.\n\n👇 Ваша ссылка добавлена в чат ({chat_name}):\n{link}"
+    # Красивый текст с обращением к админу
+    text = (
+        f"✅ {user_name}, всё выполнено!\n"
+        f"⏳ Ждём вас через 5 публикаций.\n\n"
+        f"👇 Ваша ссылка добавлена в чат ({chat_name}):\n"
+        f"{link}\n\n"
+        f"💬 По всем вопросам обращайтесь к админу:\n"
+        f"{ADMIN_LINK}"
+    )
     send_msg(vk, peer_id, text, keyboard=kb)
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
-        # Минимальная задержка для теста (0.5 сек), чтобы не казалось, что бот завис
         time.sleep(0.5) 
         
         row = db_exec(f"SELECT link, owner_id, item_id FROM verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
@@ -145,22 +152,13 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
             return
 
         link, owner_id, item_id = row[0]
-        
-        # --- ИМИТАЦИЯ ПРОВЕРКИ (ТЕСТ) ---
-        # В будущем здесь будет реальная проверка, а пока просто пропускаем
-        pass
-
-        # Удаляем из временной таблицы проверок
         db_exec(f"DELETE FROM verify_{chat_type} WHERE user_id = ?", (user_id,))
-        
-        # Добавляем в очередь и отправляем сообщение об успехе
         add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id)
         
     except Exception as e:
         print(f"ОШИБКА В ПОТОКЕ ПРОВЕРКИ: {e}", flush=True)
         send_msg(vk, peer_id, "❌ Произошла ошибка при проверке. Попробуйте еще раз.")
     finally:
-        # ГАРАНТИРОВАННО снимаем блокировку, чтобы бот не зависал навсегда
         _VERIFY_IN_PROGRESS.discard(user_id)
 
 def handle_message_event(vk, event):
@@ -182,7 +180,7 @@ def handle_message_event(vk, event):
         chat_name = CHAT_NAMES.get(c_type, c_type)
         rules_text = (
             f"📜 Правила чата {chat_name}:\n"
-            "1. Добавьте админа в друзья: https://vk.ru/id1120837312\n"
+            f"1. Добавьте админа в друзья: {ADMIN_LINK}\n"
             "2. Выполните условия.\n"
             "3. За 10 приглашенных — VIP на 1 день!"
         )
@@ -237,7 +235,11 @@ def process_message(vk, event):
                 return
 
         # --- КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ ---
-        if text.lower() in ['💬 наши чаты', 'наши чаты']:
+        # Добавил проверку текста без эмодзи, чтобы бот 100% понимал кнопки
+        clean_text = text.replace('💬', '').replace('💎', '').replace('📜', '').strip().lower()
+        clean_text = re.sub(r'\s+', ' ', clean_text) # убираем лишние пробелы
+
+        if 'наши чаты' in clean_text:
             kb = VkKeyboard(inline=True)
             for c_type, links in CHAT_LINKS.items():
                 if c_type != chat_type and links:
@@ -245,14 +247,14 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
-        elif text.lower() in ['💎 заказать vip', 'заказать vip']:
-            send_msg(vk, peer_id, "💎 Для заказа VIP-услуг напишите админу: https://vk.ru/id1120837312", keyboard=get_main_reply_kb())
+        elif 'заказать vip' in clean_text:
+            send_msg(vk, peer_id, f"💎 Для заказа VIP-услуг напишите админу:\n{ADMIN_LINK}", keyboard=get_main_reply_kb())
             return
 
-        elif text.lower() in ['📜 правила чата', 'правила чата', '/start']:
+        elif 'правила' in clean_text or '/start' in clean_text:
             rules_text = (
                 f"📜 Правила чата {chat_name}:\n"
-                "1. Добавьте админа в друзья: https://vk.ru/id1120837312\n"
+                f"1. Добавьте админа в друзья: {ADMIN_LINK}\n"
                 "2. Выполните условия.\n"
                 "3. За 10 приглашенных — VIP на 1 день!"
             )
@@ -283,13 +285,9 @@ def process_message(vk, event):
                 
                 db_exec(f"INSERT OR REPLACE INTO verify_{chat_type} (user_id, link, owner_id, item_id) VALUES (?, ?, ?, ?)", (user_id, text, owner, item))
                 
-                # Сообщение, что проверка пошла
                 send_msg(vk, peer_id, "⏳ Проверяю ваши условия...")
                 
-                # Добавляем в список заблокированных от спама
                 _VERIFY_IN_PROGRESS.add(user_id)
-                
-                # Запускаем поток, который быстро все проверит и выдаст ответ
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
                 return
             else:
