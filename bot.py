@@ -17,18 +17,16 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-# ВКЛЮЧИТЬ ИМИТАЦИЮ (True - для тестов, False - реальная проверка)
 FAKE_CHECK = True 
 
-# ID ЧАТОВ (ВПИШИ СВОИ ID!)
+# ВРЕМЕННО СТАВИМ ЗАГЛУШКИ, ПОТОМ ЗАМЕНИМ НА ТВОИ ID
 CHATS_CONFIG = {
     2000000001: 'repost',
     2000000002: 'like',
     2000000003: 'comment',
-    2000000004: 'subscribe' # <-- ID чата подписок
+    2000000004: 'subscribe'
 }
 
-# ТОКЕНЫ
 USER_TOKENS = []
 env_token_1 = os.environ.get('USER_TOKEN_1')
 if env_token_1: USER_TOKENS.append(env_token_1)
@@ -55,9 +53,6 @@ _VERIFY_IN_PROGRESS = set()
 DB_LOCK = threading.Lock()
 _USER_NAME_CACHE = {}
 
-# =====================================================================
-# БАЗА ДАННЫХ
-# =====================================================================
 def init_db():
     with DB_LOCK:
         conn = sqlite3.connect(DB_PATH, timeout=10)
@@ -86,9 +81,6 @@ def db_exec(query, params=(), fetch=False):
         finally:
             conn.close()
 
-# =====================================================================
-# ПРОВЕРКА (ЛАЙКИ И ПОДПИСКИ)
-# =====================================================================
 def get_available_token():
     now = time.time()
     with _token_lock:
@@ -105,12 +97,10 @@ def check_like_or_sub(user_id, obj_type, owner_id, item_id):
     token = get_available_token()
     if not token: return None
     
-    # Если это подписка
     if obj_type == 'subscribe':
         url = 'https://api.vk.com/method/groups.isMember'
         params = {'group_id': abs(owner_id), 'user_id': user_id, 'access_token': token, 'v': '5.199'}
     else:
-        # Если лайк
         vk_type = 'post'
         if obj_type == 'clip' or obj_type == 'video': vk_type = obj_type
         elif obj_type == 'wall': vk_type = 'post'
@@ -134,9 +124,6 @@ def check_like_or_sub(user_id, obj_type, owner_id, item_id):
                 return res.get('response', {}).get('liked', 0) == 1
     except: return None
 
-# =====================================================================
-# ВСПОМОГАТЕЛЬНЫЕ
-# =====================================================================
 def get_user_name(vk, user_id):
     global _USER_NAME_CACHE
     if user_id in _USER_NAME_CACHE: return _USER_NAME_CACHE[user_id]
@@ -164,9 +151,6 @@ def send_msg(vk, peer_id, text, delete_after=None):
         return msg_id
     except: pass
 
-# =====================================================================
-# ЛОГИКА
-# =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id):
     table_q = f"queue_{chat_type}"
     count = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
@@ -310,9 +294,6 @@ def start_step2(vk, peer_id, chat_type, user_id, wait_time=60):
             add_to_queue(vk, peer_id, chat_type, user_id, link, owner_id, item_id)
         _VERIFY_IN_PROGRESS.discard(user_id)
 
-# =====================================================================
-# ОБРАБОТКА СООБЩЕНИЙ
-# =====================================================================
 def process_message(vk, event):
     try:
         msg = event.obj.message
@@ -326,6 +307,9 @@ def process_message(vk, event):
         text = re.sub(r'^@club\d+\s*', '', text).strip()
 
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
+        
+        # --- ЛОГИРОВАНИЕ ВСЕХ СООБЩЕНИЙ ---
+        print(f"СООБЩЕНИЕ: '{text}' | ЧАТ: {peer_id} | ТИП: {chat_type}", flush=True)
 
         if text.lower() == '/chatid':
             send_msg(vk, peer_id, f"ID этого чата: `{peer_id}`\nТип в конфиге: `{chat_type}`")
@@ -352,13 +336,12 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, "❌ Эту команду нужно писать в самом чате.")
                     return
                     
-                # Ищем ссылку на пост ИЛИ на группу (для подписок)
                 if chat_type == 'subscribe':
-                    m = re.search(r'(?:vk\.(?:com|ru)/)?(club|public)?(\d+)', text)
+                    m = re.search(r'(?:club|public)?(\d+)', text)
                     if not m:
-                        send_msg(vk, peer_id, "❌ Ошибка. Пришли ссылку на сообщество (например, vk.com/club123).")
+                        send_msg(vk, peer_id, "❌ Ошибка. Пришли ссылку на сообщество (например, club123).")
                         return
-                    v_owner = -int(m.group(2)) # Делаем ID отрицательным для группы
+                    v_owner = -int(m.group(1))
                     v_item = 0
                 else:
                     m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
@@ -390,20 +373,17 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, f"🧹 VIP чата **{chat_type}** очищен!")
                 return
 
-        # --- ОБРАБОТКА ССЫЛОК ОТ ЮЗЕРОВ ---
         if chat_type == 'subscribe':
-            # Для чата подписок ищем ссылку на группу
-            m = re.search(r'(?:vk\.(?:com|ru)/)?(club|public)?(\d+)', text)
+            m = re.search(r'(?:club|public)?(\d+)', text)
             if m:
                 if user_id in _VERIFY_IN_PROGRESS:
                     send_msg(vk, peer_id, "⏳ Подождите, идет проверка.", delete_after=30)
                     return
-                owner_id = -int(m.group(2))
+                owner_id = -int(m.group(1))
                 item_id = 0
                 start_step1(vk, peer_id, chat_type, user_id, text, owner_id, item_id, msg_id)
                 return
         else:
-            # Для остальных чатов ищем ссылку на пост
             m = re.search(r'(wall|video|clip)(-?\d+)_(\d+)', text)
             if m:
                 if user_id in _VERIFY_IN_PROGRESS:
