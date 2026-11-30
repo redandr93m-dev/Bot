@@ -28,7 +28,7 @@ GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-FAKE_CHECK = True 
+FAKE_CHECK = False # ВКЛЮЧЕНА РЕАЛЬНАЯ ПРОВЕРКА!
 
 CHAT_NAMES = {
     'like': 'Лайки 15/5 |Хаген',
@@ -37,7 +37,6 @@ CHAT_NAMES = {
     'subscribe': 'Подписки 15/5| Хаген'
 }
 
-# НОВЫЕ ID ЧАТОВ
 CHATS_CONFIG = {
     2000000006: 'like',      # Лайки
     2000000009: 'repost',    # Репосты
@@ -45,17 +44,20 @@ CHATS_CONFIG = {
     2000000008: 'subscribe'  # Подписки
 }
 
-# ОБНОВИ ССЫЛКИ!
+# НОВЫЕ ССЫЛКИ
 CHAT_LINKS = {
-    'like': ['https://vk.me/join/rJDuS4jvI3O1lL1W2Tj7fZ4tEdgDq4bHqjU='], # Пример (может быть старая ссылка)
-    'repost': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_РЕПОСТЫ'],
-    'comment': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_КОММЕНТАРИИ'],
-    'subscribe': ['ССЫЛКА_НА_НОВЫЙ_ЧАТ_ПОДПИСКИ']
+    'like': ['https://vk.me/join/rJDuS4jvI3O1lL1W2Tj7fZ4tEdgDq4bHqjU='],
+    'repost': ['https://vk.me/join/AZQ1dxJeLipXrs/3Re7J7/L7'],
+    'comment': ['https://vk.me/join/AZQ1d3yOSCqp2juksaTVTsRk'],
+    'subscribe': ['https://vk.me/join/AZQ1d3ZmCyrkdBtTwskaYHAb']
 }
 
+# СБОР ТОКЕНОВ
 USER_TOKENS = []
 env_token_1 = os.environ.get('USER_TOKEN_1')
+env_token_2 = os.environ.get('USER_TOKEN_2')
 if env_token_1: USER_TOKENS.append(env_token_1)
+if env_token_2: USER_TOKENS.append(env_token_2)
 
 # =====================================================================
 # БАЗА ДАННЫХ
@@ -71,7 +73,6 @@ def init_db():
         for chat_type in CHATS_CONFIG.values():
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
-            c.execute(f'CREATE TABLE IF NOT EXISTS tasks_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, target_link TEXT, checked INTEGER DEFAULT 0)')
             c.execute(f'CREATE TABLE IF NOT EXISTS pending_verify_{chat_type} (user_id INTEGER PRIMARY KEY, link TEXT, start_time INTEGER)')
         conn.commit()
         conn.close()
@@ -110,6 +111,73 @@ def send_msg(vk, peer_id, text, keyboard=None):
         return vk.messages.send(**kwargs)
     except Exception as e: 
         logger.error(f"ОШИБКА ОТПРАВКИ (peer_id: {peer_id}): {e}")
+
+# =====================================================================
+# ФУНКЦИИ ПРОВЕРКИ (ЧЕРЕЗ USER TOKEN)
+# =====================================================================
+def get_random_user_api():
+    if not USER_TOKENS:
+        return None
+    token = random.choice(USER_TOKENS)
+    try:
+        return vk_api.VkApi(token=token).get_api()
+    except:
+        return None
+
+def check_like(user_id, owner_id, item_id):
+    api = get_random_user_api()
+    if not api: return False
+    try:
+        res = api.likes.isLiked(type='post', owner_id=owner_id, item_id=item_id, user_id=user_id)
+        return res.get('liked', 0) == 1
+    except Exception as e:
+        logger.error(f"[CHECK_LIKE] Ошибка: {e}")
+        return False
+
+def check_repost(user_id, owner_id, item_id):
+    api = get_random_user_api()
+    if not api: return False
+    try:
+        # Ищем репост на стене пользователя
+        res = api.wall.get(owner_id=user_id, count=20, filter='reposts')
+        for item in res.get('items', []):
+            if 'copy_history' in item:
+                for copy in item['copy_history']:
+                    if copy['owner_id'] == owner_id and copy['id'] == item_id:
+                        return True
+        return False
+    except Exception as e:
+        logger.error(f"[CHECK_REPOST] Ошибка: {e}")
+        return False
+
+def check_subscribe(user_id, group_id):
+    api = get_random_user_api()
+    if not api: return False
+    try:
+        res = api.groups.isMember(group_id=abs(group_id), user_id=user_id)
+        return res == 1
+    except Exception as e:
+        logger.error(f"[CHECK_SUB] Ошибка: {e}")
+        return False
+
+def check_comment(user_id, owner_id, item_id):
+    api = get_random_user_api()
+    if not api: return False
+    try:
+        # Берем последние 100 комментариев
+        res = api.wall.getComments(owner_id=owner_id, post_id=item_id, count=100, need_likes=0)
+        for comment in res.get('items', []):
+            if comment['from_id'] == user_id:
+                # Очищаем от смайликов (удаляем [id|...] и просто смайлики)
+                text = re.sub(r'\[.*?\]', '', comment['text'])
+                text = re.sub(r'[^\w\s]', '', text) # убираем пунктуацию
+                words = text.split()
+                if len(words) >= 4:
+                    return True
+        return False
+    except Exception as e:
+        logger.error(f"[CHECK_COMMENT] Ошибка: {e}")
+        return False
 
 # =====================================================================
 # КЛАВИАТУРЫ
@@ -170,16 +238,60 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
-        time.sleep(90)
+        time.sleep(90) # Ждем 1.5 минуты
         
-        if FAKE_CHECK:
-            link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
-            if link_row:
-                add_to_queue(vk, peer_id, chat_type, user_id, link_row[0][0])
-                db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+        # Получаем ссылку пользователя
+        link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
+        if not link_row: return
+        user_link = link_row[0][0]
+        
+        # Получаем список всех ссылок из очереди для проверки
+        queue_items = db_exec(f"SELECT link FROM queue_{chat_type}", fetch=True)
+        
+        if not queue_items:
+            # Если очередь пуста, просто добавляем
+            add_to_queue(vk, peer_id, chat_type, user_id, user_link)
+            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            return
+
+        all_passed = True
+        failed_target = ""
+
+        for (target_link,) in queue_items:
+            # Парсим ссылку цели
+            m = re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', target_link)
+            if not m: continue
+            
+            o_type = m.group(1)
+            owner = int(m.group(2))
+            item = int(m.group(3)) if m.group(3) else 0
+            
+            # В зависимости от типа чата проверяем
+            passed = False
+            if chat_type == 'like':
+                if o_type == 'wall': passed = check_like(user_id, owner, item)
+            elif chat_type == 'repost':
+                if o_type == 'wall': passed = check_repost(user_id, owner, item)
+            elif chat_type == 'comment':
+                if o_type == 'wall': passed = check_comment(user_id, owner, item)
+            elif chat_type == 'subscribe':
+                if owner < 0: passed = check_subscribe(user_id, owner)
+                else: passed = True # Если ссылка на пост юзера, пропускаем
+            
+            if not passed:
+                all_passed = False
+                failed_target = target_link
+                break
+            
+            time.sleep(1) # Пауза между запросами к API
+
+        if all_passed:
+            add_to_queue(vk, peer_id, chat_type, user_id, user_link)
+            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
         else:
-            pass
-        
+            send_msg(vk, peer_id, f"❌ Проверка не пройдена!\nВы не выполнили условие для ссылки:\n{failed_target}\n\nУбедитесь, что вы выполнили все задания из очереди и попробуйте снова.")
+            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+
     except Exception as e:
         logger.error(f"[ПРОВЕРКА] Ошибка у {user_id}: {e}")
         send_msg(vk, peer_id, "❌ Произошла ошибка при проверке. Попробуйте еще раз.")
@@ -288,17 +400,21 @@ def handle_message_event(vk, event):
 
     elif cmd == 'admin_del_q':
         q_id = payload.get('id')
+        row = db_exec(f"SELECT link FROM queue_{chat_type} WHERE id = ?", (q_id,), fetch=True)
+        deleted_link = row[0][0] if row else "Неизвестно"
         db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (q_id,))
         logger.info(f"[УДАЛЕНИЕ] Удалена запись {q_id} из очереди {chat_type}")
-        send_msg(vk, peer_id, f"✅ Ссылка удалена из очереди.")
+        send_msg(vk, peer_id, f"✅ Ссылка удалена из очереди:\n{deleted_link}")
         text, kb = build_stats_message(vk, chat_type, 0, False)
         send_msg(vk, peer_id, text, keyboard=kb)
 
     elif cmd == 'admin_del_v':
         v_id = payload.get('id')
+        row = db_exec(f"SELECT link FROM vip_{chat_type} WHERE id = ?", (v_id,), fetch=True)
+        deleted_link = row[0][0] if row else "Неизвестно"
         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (v_id,))
         logger.info(f"[УДАЛЕНИЕ] Удален VIP {v_id} из {chat_type}")
-        send_msg(vk, peer_id, f"✅ VIP-пост удален.")
+        send_msg(vk, peer_id, f"✅ VIP-пост удален:\n{deleted_link}")
         text, kb = build_stats_message(vk, chat_type, 0, True)
         send_msg(vk, peer_id, text, keyboard=kb)
 
@@ -345,7 +461,11 @@ def process_message(vk, event):
         user_id = msg['from_id']
         text = msg.get('text', '').strip()
         
-        # МЯГКАЯ МОДЕРАЦИЯ (без удаления)
+        # ОЧИСТКА ОТ УПОМИНАНИЙ (для всех!)
+        text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
+        text = re.sub(r'^@club\d+\s*', '', text).strip()
+        
+        # МЯГКАЯ МОДЕРАЦИЯ
         if str(user_id) != str(ADMIN_ID) and user_id != -GROUP_ID:
             is_link = bool(re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', text)) or \
                       bool(re.search(r'vk\.(?:com|ru)/[a-zA-Z0-9_]+', text))
@@ -354,20 +474,18 @@ def process_message(vk, event):
             is_admin_button = any(kw in text.lower() for kw in ['статистика', 'vip-очередь', 'к админке', 'добавить vip', 'удалить vip', 'очистить все'])
             
             if not is_link and not is_button and not is_admin_button:
-                # Вместо удаления просто пишем предупреждение
                 send_msg(vk, peer_id, f"⚠️ {get_user_name(vk, user_id)}, здесь можно отправлять только ссылки!")
                 logger.info(f"[МОДЕРАЦИЯ] Предупреждение выдано {user_id} за текст: {text}")
                 return
 
         if not text: return
         
-        text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
-        text = re.sub(r'^@club\d+\s*', '', text).strip()
-        
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
-
         logger.info(f"[СООБЩЕНИЕ] От {user_id} в {chat_type}: '{text}'")
 
+        # =========================================================
+        # АДМИН-КОМАНДЫ
+        # =========================================================
         if str(user_id) == str(ADMIN_ID):
             if 'статистика' in text.lower():
                 text_out, kb = build_stats_message(vk, chat_type, 0, False)
@@ -432,7 +550,7 @@ def process_message(vk, event):
                         table_v = f"vip_{chat_type}"
                         db_exec(f"INSERT INTO {table_v} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
                         logger.info(f"[АДМИН] Добавлен VIP {link} в {chat_type} на {days} дн.")
-                        send_msg(vk, peer_id, f"✅ VIP добавлен в чат {CHAT_NAMES.get(chat_type)} на {days} дн. (0 = навсегда)", keyboard=get_main_reply_kb())
+                        send_msg(vk, peer_id, f"✅ VIP успешно добавлен в чат {CHAT_NAMES.get(chat_type)} на {days} дн. (0 = навсегда)\nСсылка: {link}", keyboard=get_main_reply_kb())
                     else:
                         send_msg(vk, peer_id, "❌ Неверный формат ссылки. Пример: /addvip https://vk.com/wall-123_456 0", keyboard=get_main_reply_kb())
                 else:
@@ -445,6 +563,9 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, f"🧹 Все VIP чата {CHAT_NAMES.get(chat_type)} удалены.", keyboard=get_main_reply_kb())
                 return
 
+        # =========================================================
+        # КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ
+        # =========================================================
         clean_text = text.replace('💬', '').replace('💎', '').replace('📜', '').strip().lower()
         clean_text = re.sub(r'\s+', ' ', clean_text)
 
@@ -464,6 +585,7 @@ def process_message(vk, event):
             send_rules(vk, peer_id, chat_type)
             return
 
+        # --- ОТПРАВКА ССЫЛКИ ПОЛЬЗОВАТЕЛЕМ ---
         if chat_type != 'private':
             if db_exec(f"SELECT id FROM queue_{chat_type} WHERE user_id = ?", (user_id,), fetch=True):
                 send_msg(vk, peer_id, "❌ Вы уже находитесь в очереди!")
@@ -476,7 +598,7 @@ def process_message(vk, event):
                 
                 db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
                 
-                send_msg(vk, peer_id, "⏳ Принято! У вас есть 1.5 минуты, чтобы пролайкать все посты из очереди.\nПроверяю...")
+                send_msg(vk, peer_id, "⏳ Принято! У вас есть 1.5 минуты, чтобы пролайкать/прокомментировать все посты из очереди.\nПроверяю...")
                 logger.info(f"[ССЫЛКА] Пользователь {user_id} отправил {text} в {chat_type}. Ожидание 1.5 мин.")
                 
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
@@ -484,36 +606,4 @@ def process_message(vk, event):
                 
             else:
                 if 'vk.com' in text or 'vk.ru' in text:
-                    send_msg(vk, peer_id, "❌ Не удалось распознать ссылку. Пришлите ссылку на пост (wall), видео (video) или группу (club).")
-                else:
-                    send_msg(vk, peer_id, "❌ Пожалуйста, отправьте ссылку на ваш пост или группу для выполнения задания.")
-
-    except Exception as e:
-        logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", exc_info=True)
-
-# =====================================================================
-# ЗАПУСК
-# =====================================================================
-def main():
-    if VK_TOKEN == 'ТОКЕН_БОТА': 
-        logger.error("Токен не указан!")
-        return
-        
-    vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
-    vk = vk_session.get_api()
-    
-    while True:
-        try:
-            longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
-            logger.info("=== БОТ ЗАПУЩЕН ===")
-            for event in longpoll.listen():
-                if event.type == VkBotEventType.MESSAGE_NEW:
-                    process_message(vk, event)
-                elif event.type == VkBotEventType.MESSAGE_EVENT:
-                    handle_message_event(vk, event)
-        except Exception as e:
-            logger.error(f"ОШИБКА LONGPOLL: {e}. Ждем 5 сек...")
-            time.sleep(5)
-
-if __name__ == '__main__':
-    main()
+                    send_msg(vk, peer_id, "❌ Не удалось распознать ссылку. Пришлите ссылку на пост (wall),
