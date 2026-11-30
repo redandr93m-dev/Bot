@@ -17,7 +17,34 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 
-USER_TOKEN = 'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzfBOZqBaylWiVbAPYzQPP-RoR93GDjbZQeL6PSBwzChjTu7T39P_WJZrMi882TeFg60zY9_3Okv5XaF4QQSE_J4SJNJci3HYSyE5942x8Gc8zQoRRVxOSsbyy3rZrWB1U8CpC63EEQBdDgzpCgfKETptrltw'
+# Собираем токены: сначала берем из секретов Amvera, потом из резервного списка
+USER_TOKENS = []
+
+# 1. Пытаемся взять токены из переменных окружения (секретов)
+env_token_1 = os.environ.get('USER_TOKEN_1')
+if env_token_1: USER_TOKENS.append(env_token_1)
+
+env_token_2 = os.environ.get('USER_TOKEN_2')
+if env_token_2: USER_TOKENS.append(env_token_2)
+
+env_token_3 = os.environ.get('USER_TOKEN_3')
+if env_token_3: USER_TOKENS.append(env_token_3)
+
+# 2. Если в секретах пусто, добавляем старые токены (резерв)
+# (Можешь оставить здесь свой старый токен, пока он работает)
+RESERVE_TOKENS = [
+    'vk1.a.rVIsfLJmMiu32VkjlQk4ef9nsf4Uqm7nFjJ5OOhDnFW49yTKa6JGESJgxdzfBOZqBaylWiVbAPYzQPP-RoR93GDjbZQeL6PSBwzChjTu7T39P_WJZrMi882TeFg60zY9_3Okv5XaF4QQSE_J4SJNJci3HYSyE5942x8Gc8zQoRRVxOSsbyy3rZrWB1U8CpC63EEQBdDgzpCgfKETptrltw',
+]
+
+for t in RESERVE_TOKENS:
+    if t not in USER_TOKENS:
+        USER_TOKENS.append(t)
+
+print(f"=== ЗАГРУЖЕНО ТОКЕНОВ ДЛЯ ПРОВЕРКИ: {len(USER_TOKENS)} ===", flush=True)
+
+# Словарь для отслеживания забаненных токенов: {токен: время_разбана}
+_token_bans = {}
+_token_lock = threading.Lock()
 
 DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
 
@@ -45,8 +72,21 @@ def init_db():
 
 init_db()
 
+def get_available_token():
+    """Возвращает рабочий токен, пропуская забаненные"""
+    now = time.time()
+    with _token_lock:
+        for token in USER_TOKENS:
+            ban_until = _token_bans.get(token, 0)
+            if now > ban_until:
+                return token
+    return None
+
 def check_like(user_id, obj_type, owner_id, item_id):
-    if not USER_TOKEN: return None 
+    token = get_available_token()
+    if not token:
+        print("Все токены в бане! Ждем...", flush=True)
+        return None
     
     vk_type = 'post'
     if obj_type == 'clip' or obj_type == 'video':
@@ -60,7 +100,7 @@ def check_like(user_id, obj_type, owner_id, item_id):
         'type': vk_type,
         'owner_id': owner_id, 
         'item_id': item_id, 
-        'access_token': USER_TOKEN, 
+        'access_token': token, 
         'v': '5.199'
     }
     data = urllib.parse.urlencode(params).encode('utf-8')
@@ -68,8 +108,17 @@ def check_like(user_id, obj_type, owner_id, item_id):
         with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=5) as response:
             res = json.loads(response.read().decode('utf-8'))
             if 'error' in res:
-                print(f"VK API Error: {res['error'].get('error_code')} - {res['error'].get('error_msg')}", flush=True)
+                err_code = res['error'].get('error_code')
+                err_msg = res['error'].get('error_msg')
+                print(f"VK API Error ({err_code}): {err_msg} (Токен: {token[:10]}...)", flush=True)
+                
+                # Если ошибка 9 (Flood control), баним токен на 15 минут
+                if err_code == 9:
+                    with _token_lock:
+                        _token_bans[token] = time.time() + 900 
+                    print(f"Токен {token[:10]}... забанен на 15 минут!", flush=True)
                 return None
+                
             return res.get('response', {}).get('liked', 0) == 1
     except Exception as e:
         print(f"Сетевая ошибка check_like: {e}", flush=True)
@@ -138,7 +187,7 @@ def check_vip_background(vk, peer_id, user_id, wait_time=60):
 
     vips = db_exec("SELECT owner_id, item_id FROM vip_links", fetch=True)
     
-    if vips and USER_TOKEN:
+    if vips:
         failed_vips = []
         api_error = False
         
@@ -151,7 +200,7 @@ def check_vip_background(vk, peer_id, user_id, wait_time=60):
             if is_liked is False:
                 failed_vips.append(f"vk.com/wall{v_owner}_{v_item}")
             
-            time.sleep(10.0)
+            time.sleep(10.0) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -179,7 +228,7 @@ def check_queue_background(vk, peer_id, user_id, wait_time=60):
     link, owner_id, item_id = row[0]
     queue_items = db_exec("SELECT owner_id, item_id FROM queue ORDER BY id DESC LIMIT 15", fetch=True)
     
-    if queue_items and USER_TOKEN:
+    if queue_items:
         failed_links = []
         api_error = False
         
@@ -190,7 +239,7 @@ def check_queue_background(vk, peer_id, user_id, wait_time=60):
             elif res is None:
                 api_error = True
                 break 
-            time.sleep(10.0)
+            time.sleep(10.0) 
 
         if api_error:
             send_msg(vk, peer_id, "⚠️ Ошибка связи с API ВК. Попробуйте позже.", delete_after=120)
@@ -224,7 +273,7 @@ def start_step1(vk, peer_id, user_id, link_text, owner_id, item_id, msg_id):
         task_text += f"{i}. {v[0]}\n"
         
     task_text += (
-        f"\n⏳ **Проверка занимает время (около {len(vips) * 10} сек), подождите...**"
+        f"\n⏳ **Проверка занимает время, подождите...**"
     )
     
     send_msg(vk, peer_id, task_text, delete_after=360)
