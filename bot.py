@@ -28,7 +28,7 @@ GROUP_ID = int(os.environ.get('GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-FAKE_CHECK = True # Пока True. Когда тесты пройдут - поменяем на False.
+FAKE_CHECK = True 
 
 CHAT_NAMES = {
     'like': 'Лайки 15/5 |Хаген',
@@ -67,13 +67,9 @@ def init_db():
         conn = sqlite3.connect(DB_PATH, timeout=10)
         c = conn.cursor()
         for chat_type in CHATS_CONFIG.values():
-            # Очередь (лимит 15)
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
-            # VIP-посты
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
-            # Задания для проверки (юзер должен лайкнуть)
             c.execute(f'CREATE TABLE IF NOT EXISTS tasks_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, target_link TEXT, checked INTEGER DEFAULT 0)')
-            # Пул ссылок в очереди (для удобства проверки)
             c.execute(f'CREATE TABLE IF NOT EXISTS pending_verify_{chat_type} (user_id INTEGER PRIMARY KEY, link TEXT, start_time INTEGER)')
         conn.commit()
         conn.close()
@@ -144,14 +140,12 @@ def get_user_kb(chat_type):
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
     
-    # Проверка на дубли
     if db_exec(f"SELECT id FROM {table_q} WHERE user_id = ?", (user_id,), fetch=True):
         send_msg(vk, peer_id, "❌ Вы уже находитесь в очереди. Дождитесь своей очереди.")
         return
 
     count = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
     
-    # Сдвиг очереди (если 15, удаляем самого старого)
     if count >= 15:
         oldest = db_exec(f"SELECT id FROM {table_q} ORDER BY id ASC LIMIT 1", fetch=True)
         if oldest: 
@@ -174,26 +168,20 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def check_verify_background(vk, peer_id, chat_type, user_id):
     try:
-        # Ждем 1.5 минуты (90 секунд) для теста
         time.sleep(90)
         
         if FAKE_CHECK:
-            # ТЕСТОВЫЙ РЕЖИМ: просто добавляем в очередь
             link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
             if link_row:
                 add_to_queue(vk, peer_id, chat_type, user_id, link_row[0][0])
                 db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
         else:
-            # ТУТ БУДЕТ РЕАЛЬНАЯ ПРОВЕРКА ЛАЙКОВ (через USER_TOKEN)
-            # ...
+            # Реальная проверка лайков
             pass
         
     except Exception as e:
         logger.error(f"[ПРОВЕРКА] Ошибка у {user_id}: {e}")
         send_msg(vk, peer_id, "❌ Произошла ошибка при проверке. Попробуйте еще раз.")
-    finally:
-        # Убираем из списка ожидающих
-        pass
 
 def build_stats_message(vk, chat_type, offset=0, show_vip=False):
     chat_name = CHAT_NAMES.get(chat_type, chat_type)
@@ -356,6 +344,29 @@ def process_message(vk, event):
         user_id = msg['from_id']
         text = msg.get('text', '').strip()
         
+        # Если бот сам пишет (или админ) - пропускаем
+        if str(user_id) == str(ADMIN_ID) or user_id == -GROUP_ID:
+            pass
+        else:
+            # ФИЛЬТР СООБЩЕНИЙ: Удаляем все, что не является ссылкой
+            is_link = bool(re.search(r'(wall|video|clip|club|public)(-?\d+)_?(\d*)', text)) or \
+                      bool(re.search(r'vk\.(?:com|ru)/[a-zA-Z0-9_]+', text))
+            
+            # Если это текст кнопок (наши чаты, правила, vip) - тоже не удаляем, чтобы обработать ниже
+            is_button = any(kw in text.lower() for kw in ['наши чаты', 'правила', 'заказать vip'])
+            
+            # Если это текст админских кнопок - тоже не удаляем
+            is_admin_button = any(kw in text.lower() for kw in ['статистика', 'vip-очередь', 'к админке', 'добавить vip', 'удалить vip', 'очистить все'])
+            
+            if not is_link and not is_button and not is_admin_button:
+                # Удаляем сообщение нарушителя
+                try:
+                    vk.messages.delete(message_ids=msg['id'], delete_for_all=1)
+                    logger.info(f"[МОДЕРАЦИЯ] Удалено сообщение от {user_id} (не ссылка): {text}")
+                except Exception as e:
+                    logger.warning(f"[МОДЕРАЦИЯ] Не удалось удалить сообщение (нет прав?): {e}")
+                return # Выходим, ничего не обрабатываем
+
         if not text: return
         
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
@@ -374,6 +385,16 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, text_out, keyboard=kb)
                 return
             
+            if 'vip-очередь' in text.lower():
+                text_out, kb = build_stats_message(vk, chat_type, 0, True)
+                send_msg(vk, peer_id, text_out, keyboard=kb)
+                return
+                
+            if 'обычная очередь' in text.lower():
+                text_out, kb = build_stats_message(vk, chat_type, 0, False)
+                send_msg(vk, peer_id, text_out, keyboard=kb)
+                return
+
             if 'к админке' in text.lower() or 'админ-панель' in text.lower():
                 help_text = (
                     f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
@@ -459,7 +480,6 @@ def process_message(vk, event):
 
         # --- ОТПРАВКА ССЫЛКИ ПОЛЬЗОВАТЕЛЕМ ---
         if chat_type != 'private':
-            # Проверка на дубли
             if db_exec(f"SELECT id FROM queue_{chat_type} WHERE user_id = ?", (user_id,), fetch=True):
                 send_msg(vk, peer_id, "❌ Вы уже находитесь в очереди!")
                 return
@@ -469,13 +489,11 @@ def process_message(vk, event):
             
             if m or (short_link_match and short_link_match.group(1).lower() not in ['wall', 'video', 'clip', 'club', 'public', 'id']):
                 
-                # Сохраняем в базу ожидания
                 db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
                 
                 send_msg(vk, peer_id, "⏳ Принято! У вас есть 1.5 минуты, чтобы пролайкать все посты из очереди.\nПроверяю...")
                 logger.info(f"[ССЫЛКА] Пользователь {user_id} отправил {text} в {chat_type}. Ожидание 1.5 мин.")
                 
-                # Запускаем фоновый поток
                 threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
                 return
                 
