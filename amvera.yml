@@ -6,8 +6,6 @@ meta:
 
 build:
   requirementsPath: requirements.txt
-  useCache: true
 
 run:
   scriptName: bot.py
-  containerPort: 5000
