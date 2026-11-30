@@ -210,13 +210,26 @@ def process_message(vk, event):
         
         if not text: return
         
+        # Очистка от тегов чата (@club...) 
         text = re.sub(r'^\[club\d+\|.*?\]\s*', '', text).strip()
         text = re.sub(r'^@club\d+\s*', '', text).strip()
         
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
-        # --- КОМАНДЫ АДМИНА ---
+        # =========================================================
+        # АДМИН-КОМАНДЫ (ВЫНЕСЕНЫ В САМЫЙ ВЕРХ ДЛЯ НАДЕЖНОСТИ)
+        # =========================================================
         if str(user_id) == str(ADMIN_ID):
+            if text.lower() == '/admin':
+                help_text = (
+                    f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
+                    "/addvip ССЫЛКА [дней] — добавить VIP (0 - навсегда)\n"
+                    "/clearvip — удалить все VIP\n\n"
+                    "Пример: /addvip https://vk.com/wall-123_456 7"
+                )
+                send_msg(vk, peer_id, help_text, keyboard=get_main_reply_kb())
+                return
+
             if text.lower().startswith('/addvip '):
                 parts = text.split()
                 if len(parts) >= 2:
@@ -240,22 +253,14 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, "❌ Формат: /addvip https://vk.com/wall-123_456 0", keyboard=get_main_reply_kb())
                 return
             
-            elif text.lower() == '/clearvip':
+            if text.lower() == '/clearvip':
                 db_exec(f"DELETE FROM vip_{chat_type}")
                 send_msg(vk, peer_id, f"🧹 Все VIP чата {CHAT_NAMES.get(chat_type)} удалены.", keyboard=get_main_reply_kb())
                 return
 
-            elif text.lower() == '/admin':
-                help_text = (
-                    f"👑 АДМИН-ПАНЕЛЬ (чат: {CHAT_NAMES.get(chat_type)})\n\n"
-                    "/addvip ССЫЛКА [дней] — добавить VIP (0 - навсегда)\n"
-                    "/clearvip — удалить все VIP\n\n"
-                    "Пример: /addvip https://vk.com/wall-123_456 7"
-                )
-                send_msg(vk, peer_id, help_text, keyboard=get_main_reply_kb())
-                return
-
-        # --- КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ ---
+        # =========================================================
+        # КОМАНДЫ ПОЛЬЗОВАТЕЛЕЙ
+        # =========================================================
         clean_text = text.replace('💬', '').replace('💎', '').replace('📜', '').strip().lower()
         clean_text = re.sub(r'\s+', ' ', clean_text)
 
