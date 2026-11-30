@@ -7,6 +7,9 @@ import time
 import random
 import threading
 import logging
+import secrets
+import hashlib
+import base64
 from flask import Flask, request
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
@@ -29,7 +32,7 @@ GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-# НАСТРОЙКИ ДЛЯ АВТОРИЗАЦИИ
+# НОВЫЕ НАСТРОЙКИ VK ID
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
 REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://run-vkbot-xagen.amvera.io/callback')
@@ -70,6 +73,9 @@ def init_db():
         c = conn.cursor()
         c.execute('''CREATE TABLE IF NOT EXISTS user_tokens 
                      (user_id INTEGER PRIMARY KEY, access_token TEXT)''')
+        # Таблица для хранения code_verifier
+        c.execute('''CREATE TABLE IF NOT EXISTS auth_sessions 
+                     (user_id INTEGER PRIMARY KEY, code_verifier TEXT, device_id TEXT)''')
         for chat_type in CHATS_CONFIG.values():
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
@@ -101,7 +107,35 @@ def send_msg(vk, peer_id, text, keyboard=None):
         logger.error(f"ОШИБКА ОТПРАВКИ: {e}")
 
 # =====================================================================
-# ФУНКЦИИ ПРОВЕРКИ
+# ФУНКЦИИ PKCE И VK ID
+# =====================================================================
+def generate_pkce():
+    # Генерируем случайную строку (code_verifier)
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('utf-8').rstrip('=')
+    # Делаем хеш (code_challenge)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('utf-8')).digest()).decode('utf-8').rstrip('=')
+    return verifier, challenge
+
+def get_auth_url(user_id):
+    verifier, challenge = generate_pkce()
+    # Сохраняем verifier в базу, чтобы потом использовать в callback
+    db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier) VALUES (?, ?)", (user_id, verifier))
+    
+    # Формируем ссылку по новым стандартам VK ID
+    url = (
+        f"https://id.vk.ru/authorize?"
+        f"response_type=code&"
+        f"client_id={CLIENT_ID}&"
+        f"redirect_uri={REDIRECT_URI}&"
+        f"scope=wall,friends,groups,offline&"
+        f"state={user_id}&"
+        f"code_challenge={challenge}&"
+        f"code_challenge_method=S256"
+    )
+    return url
+
+# =====================================================================
+# ФУНКЦИИ ПРОВЕРКИ (БЕЗ ИЗМЕНЕНИЙ)
 # =====================================================================
 def check_like(user_id, owner_id, item_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
@@ -118,7 +152,7 @@ def check_comment(user_id, owner_id, item_id): return True
 def check_friend(user_id, target_id): return True 
 
 # =====================================================================
-# ВЕБ-СЕРВЕР ДЛЯ АВТОРИЗАЦИИ
+# ВЕБ-СЕРВЕР ДЛЯ АВТОРИЗАЦИИ (FLASK) - ОБНОВЛЕН
 # =====================================================================
 app = Flask(__name__)
 
@@ -126,21 +160,47 @@ app = Flask(__name__)
 def callback():
     code = request.args.get('code')
     user_id = request.args.get('state')
+    device_id = request.args.get('device_id') # VK ID теперь присылает device_id
     
     if not code or not user_id:
         return "Ошибка: нет кода или ID пользователя", 400
         
-    vk_session = vk_api.VkApi(app_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+    # Достаем сохраненный code_verifier
+    session = db_exec("SELECT code_verifier FROM auth_sessions WHERE user_id = ?", (user_id,), fetch=True)
+    if not session:
+        return "Ошибка: сессия авторизации не найдена", 400
+    code_verifier = session[0][0]
+
+    # Меняем код на токен через новый API VK ID
+    import requests
+    token_url = "https://id.vk.ru/oauth2/auth"
+    payload = {
+        'grant_type': 'authorization_code',
+        'code': code,
+        'client_id': CLIENT_ID,
+        'client_secret': CLIENT_SECRET,
+        'redirect_uri': REDIRECT_URI,
+        'code_verifier': code_verifier,
+        'device_id': device_id
+    }
+    
     try:
-        vk_session.auth(token_only=True, code=code, redirect_uri=REDIRECT_URI)
-        token = vk_session.token['access_token']
+        response = requests.post(token_url, data=payload)
+        res_data = response.json()
         
-        db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
-        
-        vk_bot = vk_api.VkApi(token=VK_TOKEN).get_api()
-        send_msg(vk_bot, user_id, "✅ Авторизация прошла успешно! Теперь я могу проверять твои лайки. Пришли ссылку еще раз.")
-        
-        return "✅ Авторизация прошла успешно! Вернитесь в ВК."
+        if 'access_token' in res_data:
+            token = res_data['access_token']
+            db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
+            db_exec("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+            
+            vk_bot = vk_api.VkApi(token=VK_TOKEN).get_api()
+            send_msg(vk_bot, user_id, "✅ Авторизация прошла успешно! Теперь я могу проверять твои лайки. Пришли ссылку еще раз.")
+            
+            return "✅ Авторизация прошла успешно! Вернитесь в ВК."
+        else:
+            logger.error(f"Ошибка VK ID: {res_data}")
+            return f"Ошибка авторизации: {res_data.get('error_description', 'Неизвестно')}", 400
+            
     except Exception as e:
         logger.error(f"Ошибка OAuth: {e}")
         return f"Ошибка авторизации: {e}", 400
@@ -150,7 +210,7 @@ def run_flask():
     app.run(host='0.0.0.0', port=port)
 
 # =====================================================================
-# ОЧЕРЕДЬ
+# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ (БЕЗ ИЗМЕНЕНИЙ)
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
@@ -211,8 +271,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         else:
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
             if not has_token:
-                # ТУТ ДОБАВЛЕНЫ ПРАВА friends,groups
-                auth_url = f"https://oauth.vk.com/authorize?client_id={CLIENT_ID}&display=page&redirect_uri={REDIRECT_URI}&scope=wall,friends,groups,offline&response_type=code&state={user_id}"
+                auth_url = get_auth_url(user_id)
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
                 send_msg(vk, peer_id, "⚠️ Для проверки нужно 1 раз авторизоваться. Нажмите кнопку ниже и пришлите ссылку заново:", keyboard=kb)
@@ -224,7 +283,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id):
         logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
 
 # =====================================================================
-# ОСНОВНОЙ ОБРАБОТЧИК
+# ОСНОВНОЙ ОБРАБОТЧИК (БЕЗ ИЗМЕНЕНИЙ)
 # =====================================================================
 def process_message(vk, event):
     try:
@@ -236,7 +295,6 @@ def process_message(vk, event):
         if not text: return
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
-        # --- АДМИН-КОМАНДЫ ---
         if str(user_id) == str(ADMIN_ID):
             if text.lower() == '/admin':
                 help_text = (
@@ -255,20 +313,20 @@ def process_message(vk, event):
                     for c_type in CHATS_CONFIG.values():
                         db_exec(f"DELETE FROM pending_verify_{c_type} WHERE user_id = ?", (target_id,))
                         db_exec(f"DELETE FROM queue_{c_type} WHERE user_id = ?", (target_id,))
-                    send_msg(vk, peer_id, f"✅ Пользователь {target_id} удален из авторизованных и очередей.")
+                    send_msg(vk, peer_id, f"✅ Пользователь {target_id} удален.")
                 else:
                     send_msg(vk, peer_id, "❌ Формат: /reset_user 1234567")
                 return
 
             if text.lower() == '/wipe_all':
                 db_exec("DELETE FROM user_tokens")
+                db_exec("DELETE FROM auth_sessions")
                 for c_type in CHATS_CONFIG.values():
                     db_exec(f"DELETE FROM pending_verify_{c_type}")
                     db_exec(f"DELETE FROM queue_{c_type}")
                     db_exec(f"DELETE FROM vip_{c_type}")
                 send_msg(vk, peer_id, "🧹 ВСЯ БАЗА ДАННЫХ ПОЛНОСТЬЮ ОЧИЩЕНА.")
                 return
-        # --- КОНЕЦ АДМИН-КОМАНД ---
 
         m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
         if chat_type != 'private' and m:
@@ -276,7 +334,7 @@ def process_message(vk, event):
             db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
             
             if not has_token:
-                auth_url = f"https://oauth.vk.com/authorize?client_id={CLIENT_ID}&display=page&redirect_uri={REDIRECT_URI}&scope=wall,friends,groups,offline&response_type=code&state={user_id}"
+                auth_url = get_auth_url(user_id)
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
                 send_msg(vk, peer_id, "⚠️ Вы первый раз кидаете ссылку. Мне нужно ваше разрешение, чтобы проверять лайки.\n\n1. Нажмите кнопку ниже\n2. Разрешите доступ\n3. Пришлите ссылку еще раз", keyboard=kb)
