@@ -2,8 +2,14 @@ meta:
   environment: python
   toolchain:
     name: pip
-    version: "3.10"
+    version: 3.10 # или твоя версия
+
+build:
+  requirements: requirements.txt
+  script: bot.py
 
 run:
-  command: python -u bot.py
-  singleton: true
+  command: python bot.py
+  # ЭТА СТРОКА ВАЖНА ДЛЯ FLASK:
+  ports:
+    - "5000:5000"
