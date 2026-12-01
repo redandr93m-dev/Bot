@@ -359,6 +359,16 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
     try:
+        # ЕСЛИ АДМИН - ДОБАВЛЯЕМ СРАЗУ БЕЗ ЗАДЕРЖЕК И ПРОВЕРОК
+        if is_admin(user_id):
+            link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
+            if link_row:
+                user_link = link_row[0][0]
+                if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
+                    db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            return
+
+        # ДЛЯ ОБЫЧНЫХ ПОЛЬЗОВАТЕЛЕЙ (с задержкой)
         if not is_retry: time.sleep(30)
         
         link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
