@@ -253,8 +253,24 @@ def safe_api_call(api_method, **kwargs):
             LAST_API_CALL_TIME = time.time()
 
 # =====================================================================
-# ФУНКЦИИ ПРОВЕРКИ
+# ФУНКЦИИ ПРОВЕРКИ И ССЫЛОК
 # =====================================================================
+def resolve_link(vk_api_instance, link):
+    # Превращает короткую ссылку в club/public ID
+    match = re.search(r'vk\.(com|ru)/([a-zA-Z0-9_]+)', link)
+    if match:
+        screen_name = match.group(2)
+        try:
+            res = safe_api_call(vk_api_instance.utils.resolveScreenName, screen_name=screen_name)
+            if res and isinstance(res, dict) and 'object_id' in res:
+                if res['type'] == 'group':
+                    return f"https://vk.com/club{res['object_id']}"
+                elif res['type'] == 'user':
+                    return f"https://vk.com/id{res['object_id']}"
+        except Exception as e:
+            logger.error(f"Ошибка resolveScreenName: {e}")
+    return link
+
 def get_api(user_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
     if not token_row: 
@@ -332,7 +348,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
                     return False
 
     db_exec(f"INSERT INTO {table_q} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
-    send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n{link}\n\nОна появится, когда выйдут 5 чужих.")
+    send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n{link}\n\nЖдем вашу активность через 5 публикаций.")
     return True
 
 def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
@@ -343,50 +359,50 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
         if not link_row: return
         user_link = link_row[0][0]
         
+        api = get_api(user_id)
+        if not api: return
+
+        # 1. СНАЧАЛА ПРОВЕРЯЕМ VIP
         vip_items = db_exec(f"SELECT link FROM vip_{chat_type}", fetch=True)
-        queue_items = db_exec(f"SELECT link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id ASC LIMIT 15", (user_id,), fetch=True)
-        
-        targets = [item[0] for item in vip_items] + [item[0] for item in queue_items]
-        
-        if not targets:
-            if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
-                db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
-            return
+        failed_vip = []
+        if vip_items:
+            for target in [item[0] for item in vip_items]:
+                result = check_action(user_id, chat_type, target)
+                if result is None: return
+                elif result == "ERROR_1051": return
+                elif result == False: failed_vip.append(target)
 
-        failed_targets = []
-        has_token = True
-        
-        for target in targets:
-            result = check_action(user_id, chat_type, target)
-            
-            if result is None:
-                has_token = False
-                break
-            elif result == "ERROR_1051":
-                kb = VkKeyboard(inline=True)
-                kb.add_openlink_button('🔐 Авторизоваться', link=get_auth_url(user_id))
-                send_msg(vk, peer_id, "⚠️ ВКонтакте временно ограничил проверку для этого типа ссылок. Попробуйте позже или проверьте вручную.", keyboard=kb)
-                db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
-                return
-            elif result == False:
-                failed_targets.append(target)
-
-        if not has_token:
-            auth_url = get_auth_url(user_id)
-            kb = VkKeyboard(inline=True)
-            kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
-            send_msg(vk, peer_id, "⚠️ Для проверки нужно 1 раз авторизоваться. Нажмите кнопку ниже и пришлите ссылку заново:", keyboard=kb)
-            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
-        elif failed_targets:
-            error_text = "❌ Осталось выполнить условия для:\n\n"
-            for fail_link in failed_targets[:5]:
+        if failed_vip:
+            error_text = "❌ Вы не выполнили условия VIP:\n\n"
+            for fail_link in failed_vip[:5]:
                 error_text += f"— {fail_link}\n"
             error_text += "\nСделайте это и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
             db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
-        else:
-            if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
-                db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            return
+
+        # 2. ЗАТЕМ ПРОВЕРЯЕМ ОЧЕРЕДЬ
+        queue_items = db_exec(f"SELECT link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id ASC LIMIT 15", (user_id,), fetch=True)
+        failed_queue = []
+        if queue_items:
+            for target in [item[0] for item in queue_items]:
+                result = check_action(user_id, chat_type, target)
+                if result is None: return
+                elif result == "ERROR_1051": return
+                elif result == False: failed_queue.append(target)
+
+        if failed_queue:
+            error_text = "❌ Осталось выполнить условия для:\n\n"
+            for fail_link in failed_queue[:5]:
+                error_text += f"— {fail_link}\n"
+            error_text += "\nСделайте это и пришлите ссылку заново."
+            send_msg(vk, peer_id, error_text)
+            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            return
+
+        # ЕСЛИ ВСЕ ОК
+        if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
+            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
 
     except Exception as e:
         logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
@@ -471,7 +487,6 @@ def process_message(vk, event):
         text = msg.get('text', '').strip()
         msg_id = msg['id']
         
-        # Защита от дублей LongPoll
         if peer_id in last_msg_ids and last_msg_ids[peer_id] == msg_id:
             return
         last_msg_ids[peer_id] = msg_id
@@ -480,10 +495,8 @@ def process_message(vk, event):
 
         if not text: 
             if chat_type != 'private':
-                try: 
-                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: 
-                    logger.error(f"Ошибка удаления пустого сообщения: {e}")
+                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: logger.error(f"Ошибка удаления пустого сообщения: {e}")
             return
 
         # --- ПРИВЕТСТВИЕ И МЕНЮ ---
@@ -507,44 +520,45 @@ def process_message(vk, event):
             return
 
         # --- ОБРАБОТКА ССЫЛОК ---
-        m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
-        
         if chat_type != 'private':
-            if not m:
-                try: 
-                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: 
-                    logger.error(f"Ошибка удаления не-ссылки: {e}")
+            has_link = bool(re.search(r'(vk\.(com|ru)/|wall|video|clip|club|public|id)', text))
+            if not has_link:
+                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: logger.error(f"Ошибка удаления не-ссылки: {e}")
                 return
 
             # ЗАГЛУШКА ДЛЯ НЕРАБОЧИХ ЧАТОВ
             if chat_type != 'subscribe':
-                try: 
-                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: 
-                    logger.error(f"Ошибка удаления в заглушке: {e}")
+                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: logger.error(f"Ошибка удаления в заглушке: {e}")
                 send_msg(vk, peer_id, "🛠 Этот чат временно находится в разработке. Проверка лайков и репостов через VK ID недоступна. Пока работает только чат «Подписки».")
                 return
 
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
             
-            db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
-            
+            # Убираем мусор из ссылки
+            clean_link = re.sub(r'\s+.*', '', text) # берем только первое слово
+
             if not has_token:
-                try: 
-                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: 
-                    logger.error(f"Ошибка удаления при запросе токена: {e}")
+                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: logger.error(f"Ошибка удаления при запросе токена: {e}")
                 auth_url = get_auth_url(user_id)
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
                 send_msg(vk, peer_id, "⚠️ Вы первый раз кидаете ссылку. Мне нужно ваше разрешение.\n\n1. Нажмите кнопку ниже\n2. Разрешите доступ\n3. Пришлите ссылку еще раз", keyboard=kb)
                 return
 
-            try: 
-                vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-            except Exception as e: 
-                logger.error(f"Ошибка удаления перед проверкой: {e}")
+            api = get_api(user_id)
+            if api:
+                resolved_link = resolve_link(api, clean_link)
+                if resolved_link != clean_link:
+                    clean_link = resolved_link
+                    logger.info(f"Ссылка распознана как: {clean_link}")
+
+            db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, clean_link, int(time.time())))
+
+            try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+            except Exception as e: logger.error(f"Ошибка удаления перед проверкой: {e}")
 
             send_msg(vk, peer_id, "⏳ Принято! Проверяю VIP и очередь...")
             threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
