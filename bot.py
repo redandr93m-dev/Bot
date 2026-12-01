@@ -52,7 +52,6 @@ CHAT_NAMES = {
     'friend': 'Друзья 15/5| Хаген'
 }
 
-# ID чатов сохранены
 CHATS_CONFIG = {
     2000000006: 'like',
     2000000009: 'repost',
@@ -89,6 +88,10 @@ def init_db():
         c.execute('''CREATE TABLE IF NOT EXISTS admins 
                      (user_id INTEGER PRIMARY KEY)''')
         c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
+        
+        # Новая таблица для асинхронной очереди задач
+        c.execute('''CREATE TABLE IF NOT EXISTS task_queue 
+                     (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, chat_type TEXT, link TEXT, status TEXT DEFAULT 'pending')''')
         
         for chat_type in CHATS_CONFIG.values():
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
@@ -330,7 +333,7 @@ def check_action(user_id, chat_type, target_link):
     return True
 
 # =====================================================================
-# ЛОГИКА ОЧЕРЕДИ
+# ЛОГИКА ОЧЕРЕДИ И ВОРКЕР
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
@@ -355,32 +358,27 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
     db_exec(f"INSERT INTO {table_q} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
     
-    # Пункт 4: Умные уведомления
     queue_pos = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
     send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n{link}\n\nВаша позиция: {queue_pos}\nЖдем вашу активность через 5 публикаций.")
     return True
 
-def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
+def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
     try:
-        # ЕСЛИ АДМИН - ДОБАВЛЯЕМ СРАЗУ БЕЗ ЗАДЕРЖЕК И ПРОВЕРОК
+        # ЕСЛИ АДМИН - ДОБАВЛЯЕМ СРАЗУ
         if is_admin(user_id):
-            link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
-            if link_row:
-                user_link = link_row[0][0]
-                if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
-                    db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
+                db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # Пункт 5: Текст принято
-        send_msg(vk, peer_id, "⏳ Проверяю подписки, подождите...")
-        if not is_retry: time.sleep(30)
+        # ЖЕСТКАЯ ЗАДЕРЖКА ДЛЯ ОБЫЧНЫХ ПОЛЬЗОВАТЕЛЕЙ
+        time.sleep(30)
         
-        link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
-        if not link_row: return
-        user_link = link_row[0][0]
+        send_msg(vk, peer_id, "⏳ Проверяю подписки, подождите...")
         
         api = get_api(user_id)
-        if not api: return
+        if not api: 
+            db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
+            return
 
         # 1. СНАЧАЛА ПРОВЕРЯЕМ VIP
         vip_items = db_exec(f"SELECT id, link FROM vip_{chat_type}", fetch=True)
@@ -390,18 +388,12 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
                 target = item[1]
                 result = check_action(user_id, chat_type, target)
                 
-                # Пункт 1: Мертвые ссылки
                 if result is None: 
-                    # Проверяем на ошибку 100 (не существует)
-                    m = re.search(r'(club|public|id)(-?\d+)', target)
-                    if m:
-                        test_res = safe_api_call(api.groups.getById, group_id=abs(int(m.group(2))))
-                        if not test_res:
-                            db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (item[0],))
-                            logger.info(f"Удалена мертвая VIP ссылка: {target}")
-                            continue
+                    db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
-                elif result == "ERROR_1051": return
+                elif result == "ERROR_1051": 
+                    db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
+                    return
                 elif result == False: failed_vip.append(target)
 
         if failed_vip:
@@ -410,7 +402,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
                 error_text += f"— {fail_link}\n"
             error_text += "\nПодпишитесь и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
-            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
         # 2. ЗАТЕМ ПРОВЕРЯЕМ ОЧЕРЕДЬ
@@ -421,17 +413,12 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
                 target = item[1]
                 result = check_action(user_id, chat_type, target)
                 
-                # Пункт 1: Мертвые ссылки в очереди
                 if result is None:
-                    m = re.search(r'(club|public|id)(-?\d+)', target)
-                    if m:
-                        test_res = safe_api_call(api.groups.getById, group_id=abs(int(m.group(2))))
-                        if not test_res:
-                            db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (item[0],))
-                            logger.info(f"Удалена мертвая ссылка из очереди: {target}")
-                            continue
+                    db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
-                elif result == "ERROR_1051": return
+                elif result == "ERROR_1051": 
+                    db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
+                    return
                 elif result == False: failed_queue.append(target)
 
         if failed_queue:
@@ -440,15 +427,38 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
                 error_text += f"— {fail_link}\n"
             error_text += "\nПодпишитесь и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
-            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
         # ЕСЛИ ВСЕ ОК
         if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
-            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+            db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
 
     except Exception as e:
-        logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
+        logger.error(f"[ВОРКЕР] Ошибка обработки задачи {task_id}: {e}")
+        db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
+
+def worker_loop(vk_session):
+    logger.info("--- ВОРКЕР ЗАПУЩЕН ---")
+    vk = vk_session.get_api()
+    
+    while True:
+        try:
+            # Берем одну задачу из очереди
+            task = db_exec("SELECT id, user_id, peer_id, chat_type, link FROM task_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1", fetch=True)
+            
+            if task:
+                t_id, user_id, peer_id, chat_type, link = task[0]
+                # Ставим статус "в обработке", чтобы другие воркеры не взяли
+                db_exec("UPDATE task_queue SET status = 'processing' WHERE id = ?", (t_id,))
+                
+                process_task(vk, t_id, user_id, peer_id, chat_type, link)
+            
+            time.sleep(2) # Небольшая пауза, чтобы не грузить процессор
+            
+        except Exception as e:
+            logger.error(f"[ВОРКЕР] Критическая ошибка в цикле: {e}")
+            time.sleep(5)
 
 # =====================================================================
 # АДМИН-ПАНЕЛЬ
@@ -570,7 +580,6 @@ def process_message(vk, event):
 
         # --- ОБРАБОТКА ССЫЛОК ---
         if chat_type != 'private':
-            # Пункт 6: Очистка мусора (ищем ссылку внутри текста)
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             if not link_match:
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
@@ -579,14 +588,12 @@ def process_message(vk, event):
             
             clean_link = link_match.group(2)
 
-            # ЗАГЛУШКА ДЛЯ НЕРАБОЧИХ ЧАТОВ
             if chat_type != 'subscribe':
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
                 except Exception as e: logger.error(f"Ошибка удаления в заглушке: {e}")
                 send_msg(vk, peer_id, "🛠 Этот чат временно находится в разработке. Проверка лайков и репостов через VK ID недоступна. Пока работает только чат «Подписки».")
                 return
 
-            # Пункт 2: Ограничение частоты
             now = time.time()
             if user_id in last_cmd_time and now - last_cmd_time[user_id] < 30:
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
@@ -613,12 +620,13 @@ def process_message(vk, event):
                     clean_link = resolved_link
                     logger.info(f"Ссылка распознана как: {clean_link}")
 
-            db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, clean_link, int(time.time())))
+            # ВМЕСТО ПОТОКА - ДОБАВЛЯЕМ В ОЧЕРЕДЬ ЗАДАЧ
+            db_exec("INSERT INTO task_queue (user_id, peer_id, chat_type, link) VALUES (?, ?, ?, ?)", (user_id, peer_id, chat_type, clean_link))
 
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
             except Exception as e: logger.error(f"Ошибка удаления перед проверкой: {e}")
 
-            threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
+            send_msg(vk, peer_id, "⏳ Ссылка принята в обработку. Пожалуйста, подождите...")
             return
             
     except Exception as e:
@@ -631,17 +639,15 @@ def cleanup_and_vip_checker():
     logger.info("--- СТАРТ ФОНОВОГО ЧЕКЕРА ---")
     while True:
         try:
-            time.sleep(3600)  # Раз в час
+            time.sleep(3600)
             
-            # Пункт 3: Очистка старых сессий (старше 1 часа)
             with DB_LOCK:
                 conn = sqlite3.connect(DB_PATH, timeout=10)
                 c = conn.cursor()
-                c.execute("DELETE FROM auth_sessions WHERE rowid IN (SELECT rowid FROM auth_sessions)") # Упрощенный вариант, так как нет поля времени
+                c.execute("DELETE FROM auth_sessions")
                 conn.commit()
                 conn.close()
 
-            # Пункт 7: Проверка истечения VIP
             vk_bot = vk_api.VkApi(token=VK_TOKEN).get_api()
             now_ts = int(time.time())
             for chat_type in CHATS_CONFIG.values():
@@ -650,7 +656,6 @@ def cleanup_and_vip_checker():
                     for item in expired:
                         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (item[0],))
                         logger.info(f"Истек VIP ID {item[0]} в {chat_type}")
-                        # Отправка уведомления админу
                         send_msg(vk_bot, ADMIN_ID, f"⚠️ Внимание! VIP-ссылка (ID {item[0]}) в чате «{CHAT_NAMES[chat_type]}» истекла и была удалена.")
 
         except Exception as e:
@@ -662,17 +667,21 @@ def cleanup_and_vip_checker():
 def main():
     logger.info("--- СТАРТ ФУНКЦИИ MAIN ---")
     
-    # Запуск фонового чекера
-    threading.Thread(target=cleanup_and_vip_checker, daemon=True).start()
-    
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-
     if VK_TOKEN == 'ТОКЕН_БОТА': 
         logger.error("❌ Токен не указан!")
         return
         
     vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
+    
+    # Запуск фонового чекера
+    threading.Thread(target=cleanup_and_vip_checker, daemon=True).start()
+    
+    # Запуск воркера (асинхронная очередь)
+    threading.Thread(target=worker_loop, args=(vk_session,), daemon=True).start()
+    
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+
     vk = vk_session.get_api()
     
     while True:
