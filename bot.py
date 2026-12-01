@@ -89,7 +89,6 @@ def init_db():
                      (user_id INTEGER PRIMARY KEY)''')
         c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
         
-        # Новая таблица для асинхронной очереди задач
         c.execute('''CREATE TABLE IF NOT EXISTS task_queue 
                      (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, chat_type TEXT, link TEXT, status TEXT DEFAULT 'pending')''')
         
@@ -97,6 +96,14 @@ def init_db():
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
             c.execute(f'CREATE TABLE IF NOT EXISTS pending_verify_{chat_type} (user_id INTEGER PRIMARY KEY, link TEXT, start_time INTEGER)')
+            
+            # АВТОФИКС ДЛЯ СТАРЫХ БАЗ
+            try:
+                c.execute(f"SELECT expires_at FROM vip_{chat_type} LIMIT 1")
+            except sqlite3.OperationalError:
+                logger.info(f"Добавляем колонку expires_at в таблицу vip_{chat_type}")
+                c.execute(f"ALTER TABLE vip_{chat_type} ADD COLUMN expires_at INTEGER DEFAULT 0")
+                
         conn.commit()
         conn.close()
     logger.info("=== БАЗА ДАННЫХ ГОТОВА ===")
@@ -349,7 +356,6 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
                     send_msg(vk, peer_id, f"❌ Вы сможете добавить новую ссылку только после того, как выйдут 5 чужих (осталось: {5 - new_links_count}).")
                     return False
 
-    # Очередь максимум 15. Если 15, удаляем первую (сдвигаем)
     count = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
     if count >= 15:
         oldest = db_exec(f"SELECT id FROM {table_q} ORDER BY id ASC LIMIT 1", fetch=True)
@@ -364,13 +370,11 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
     try:
-        # ЕСЛИ АДМИН - ДОБАВЛЯЕМ СРАЗУ
         if is_admin(user_id):
             if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
                 db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # ЖЕСТКАЯ ЗАДЕРЖКА ДЛЯ ОБЫЧНЫХ ПОЛЬЗОВАТЕЛЕЙ
         time.sleep(30)
         
         send_msg(vk, peer_id, "⏳ Проверяю подписки, подождите...")
@@ -380,7 +384,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # 1. СНАЧАЛА ПРОВЕРЯЕМ VIP
+        # VIP
         vip_items = db_exec(f"SELECT id, link FROM vip_{chat_type}", fetch=True)
         failed_vip = []
         if vip_items:
@@ -405,7 +409,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # 2. ЗАТЕМ ПРОВЕРЯЕМ ОЧЕРЕДЬ
+        # Очередь
         queue_items = db_exec(f"SELECT id, link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id ASC LIMIT 15", (user_id,), fetch=True)
         failed_queue = []
         if queue_items:
@@ -430,7 +434,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # ЕСЛИ ВСЕ ОК
         if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
 
@@ -444,17 +447,14 @@ def worker_loop(vk_session):
     
     while True:
         try:
-            # Берем одну задачу из очереди
             task = db_exec("SELECT id, user_id, peer_id, chat_type, link FROM task_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1", fetch=True)
             
             if task:
                 t_id, user_id, peer_id, chat_type, link = task[0]
-                # Ставим статус "в обработке", чтобы другие воркеры не взяли
                 db_exec("UPDATE task_queue SET status = 'processing' WHERE id = ?", (t_id,))
-                
                 process_task(vk, t_id, user_id, peer_id, chat_type, link)
             
-            time.sleep(2) # Небольшая пауза, чтобы не грузить процессор
+            time.sleep(2)
             
         except Exception as e:
             logger.error(f"[ВОРКЕР] Критическая ошибка в цикле: {e}")
@@ -558,7 +558,6 @@ def process_message(vk, event):
                 except Exception as e: logger.error(f"Ошибка удаления пустого сообщения: {e}")
             return
 
-        # --- ПРИВЕТСТВИЕ И МЕНЮ ---
         if text.lower() in ['/start', 'привет', 'начать']:
             welcome_text = "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку на свой пост (или профиль), и я проверю, выполнил ли ты условия."
             send_msg(vk, peer_id, welcome_text)
@@ -573,12 +572,10 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
-        # --- АДМИНКА ---
         if is_admin(user_id) and text.startswith('/'):
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        # --- ОБРАБОТКА ССЫЛОК ---
         if chat_type != 'private':
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             if not link_match:
@@ -620,7 +617,6 @@ def process_message(vk, event):
                     clean_link = resolved_link
                     logger.info(f"Ссылка распознана как: {clean_link}")
 
-            # ВМЕСТО ПОТОКА - ДОБАВЛЯЕМ В ОЧЕРЕДЬ ЗАДАЧ
             db_exec("INSERT INTO task_queue (user_id, peer_id, chat_type, link) VALUES (?, ?, ?, ?)", (user_id, peer_id, chat_type, clean_link))
 
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
@@ -673,10 +669,7 @@ def main():
         
     vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
     
-    # Запуск фонового чекера
     threading.Thread(target=cleanup_and_vip_checker, daemon=True).start()
-    
-    # Запуск воркера (асинхронная очередь)
     threading.Thread(target=worker_loop, args=(vk_session,), daemon=True).start()
     
     flask_thread = threading.Thread(target=run_flask, daemon=True)
