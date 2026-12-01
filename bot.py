@@ -143,6 +143,7 @@ def get_auth_url(user_id):
 # ВЕБ-СЕРВЕР FLASK
 # =====================================================================
 app = Flask(__name__)
+app.url_map.strict_slashes = False  # <--- ДОБАВИТЬ ВОТ ЭТУ СТРОКУ
 
 @app.route('/')
 def index():
