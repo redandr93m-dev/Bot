@@ -320,7 +320,6 @@ def check_action(user_id, chat_type, target_link):
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
     
-    # Проверка лимитов для обычных пользователей (Админы проходят мимо)
     if not is_admin(user_id):
         user_count = db_exec(f"SELECT COUNT(*) FROM {table_q} WHERE user_id = ?", (user_id,), fetch=True)[0][0]
         
@@ -462,6 +461,8 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
 # =====================================================================
 # ОСНОВНОЙ ОБРАБОТЧИК
 # =====================================================================
+last_msg_ids = {}
+
 def process_message(vk, event):
     try:
         msg = event.obj.message
@@ -470,12 +471,19 @@ def process_message(vk, event):
         text = msg.get('text', '').strip()
         msg_id = msg['id']
         
+        # Защита от дублей LongPoll
+        if peer_id in last_msg_ids and last_msg_ids[peer_id] == msg_id:
+            return
+        last_msg_ids[peer_id] = msg_id
+
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
         if not text: 
             if chat_type != 'private':
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except: pass
+                try: 
+                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: 
+                    logger.error(f"Ошибка удаления пустого сообщения: {e}")
             return
 
         # --- ПРИВЕТСТВИЕ И МЕНЮ ---
@@ -503,14 +511,18 @@ def process_message(vk, event):
         
         if chat_type != 'private':
             if not m:
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except: pass
+                try: 
+                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: 
+                    logger.error(f"Ошибка удаления не-ссылки: {e}")
                 return
 
             # ЗАГЛУШКА ДЛЯ НЕРАБОЧИХ ЧАТОВ
             if chat_type != 'subscribe':
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except: pass
+                try: 
+                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: 
+                    logger.error(f"Ошибка удаления в заглушке: {e}")
                 send_msg(vk, peer_id, "🛠 Этот чат временно находится в разработке. Проверка лайков и репостов через VK ID недоступна. Пока работает только чат «Подписки».")
                 return
 
@@ -519,16 +531,20 @@ def process_message(vk, event):
             db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
             
             if not has_token:
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except: pass
+                try: 
+                    vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: 
+                    logger.error(f"Ошибка удаления при запросе токена: {e}")
                 auth_url = get_auth_url(user_id)
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
                 send_msg(vk, peer_id, "⚠️ Вы первый раз кидаете ссылку. Мне нужно ваше разрешение.\n\n1. Нажмите кнопку ниже\n2. Разрешите доступ\n3. Пришлите ссылку еще раз", keyboard=kb)
                 return
 
-            try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-            except: pass
+            try: 
+                vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+            except Exception as e: 
+                logger.error(f"Ошибка удаления перед проверкой: {e}")
 
             send_msg(vk, peer_id, "⏳ Принято! Проверяю VIP и очередь...")
             threading.Thread(target=check_verify_background, args=(vk, peer_id, chat_type, user_id), daemon=True).start()
