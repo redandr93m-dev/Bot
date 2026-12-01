@@ -558,6 +558,7 @@ def process_message(vk, event):
                 except Exception as e: logger.error(f"Ошибка удаления пустого сообщения: {e}")
             return
 
+        # --- ПРИВЕТСТВИЕ И МЕНЮ ---
         if text.lower() in ['/start', 'привет', 'начать']:
             welcome_text = "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку на свой пост (или профиль), и я проверю, выполнил ли ты условия."
             send_msg(vk, peer_id, welcome_text)
@@ -572,10 +573,12 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
+        # --- АДМИНКА ---
         if is_admin(user_id) and text.startswith('/'):
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
+        # --- ОБРАБОТКА ССЫЛОК ---
         if chat_type != 'private':
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             if not link_match:
@@ -585,12 +588,14 @@ def process_message(vk, event):
             
             clean_link = link_match.group(2)
 
+            # ЗАГЛУШКА ДЛЯ НЕРАБОЧИХ ЧАТОВ
             if chat_type != 'subscribe':
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
                 except Exception as e: logger.error(f"Ошибка удаления в заглушке: {e}")
                 send_msg(vk, peer_id, "🛠 Этот чат временно находится в разработке. Проверка лайков и репостов через VK ID недоступна. Пока работает только чат «Подписки».")
                 return
 
+            # Ограничение частоты
             now = time.time()
             if user_id in last_cmd_time and now - last_cmd_time[user_id] < 30:
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
@@ -622,7 +627,19 @@ def process_message(vk, event):
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
             except Exception as e: logger.error(f"Ошибка удаления перед проверкой: {e}")
 
-            send_msg(vk, peer_id, "⏳ Ссылка принята в обработку. Пожалуйста, подождите...")
+            # Вывод приветствия с именем чата и предупреждением
+            chat_name = CHAT_NAMES.get(chat_type, "Неизвестный чат")
+            welcome_msg = (
+                f"🧪 Добро пожаловать в чат {chat_name}! 🧪\n\n"
+                "Бот находится в активной стадии разработки. Мы каждый день улучшаем его работу, но пока возможны небольшие баги, задержки при проверке подписок и технические перерывы.\n\n"
+                "✅ Что уже работает:\n"
+                "— Проверка подписок и VIP\n"
+                "— Соблюдение очереди\n\n"
+                "🛠 Что в разработке:\n"
+                "— Проверка лайков и репостов (в других чатах бот пока выдает заглушку)\n\n"
+                "Если вы заметили ошибку или у вас есть идеи — пишите администратору. Спасибо, что вы с нами! ❤️"
+            )
+            send_msg(vk, peer_id, welcome_msg)
             return
             
     except Exception as e:
@@ -677,16 +694,4 @@ def main():
 
     vk = vk_session.get_api()
     
-    while True:
-        try:
-            longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
-            logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ ===")
-            for event in longpoll.listen():
-                if event.type == VkBotEventType.MESSAGE_NEW:
-                    process_message(vk, event)
-        except Exception as e:
-            logger.error(f"❌ ОШИБКА LONGPOLL: {e}")
-            time.sleep(5)
-
-if __name__ == '__main__':
-    main()
+    while
