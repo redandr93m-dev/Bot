@@ -97,7 +97,6 @@ def init_db():
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
             c.execute(f'CREATE TABLE IF NOT EXISTS pending_verify_{chat_type} (user_id INTEGER PRIMARY KEY, link TEXT, start_time INTEGER)')
             
-            # АВТОФИКС ДЛЯ СТАРЫХ БАЗ
             try:
                 c.execute(f"SELECT expires_at FROM vip_{chat_type} LIMIT 1")
             except sqlite3.OperationalError:
@@ -375,7 +374,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                 db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        time.sleep(30)
+        time.sleep(5) 
         
         send_msg(vk, peer_id, "⏳ Проверяю подписки, подождите...")
         
@@ -558,7 +557,6 @@ def process_message(vk, event):
                 except Exception as e: logger.error(f"Ошибка удаления пустого сообщения: {e}")
             return
 
-        # --- ПРИВЕТСТВИЕ И МЕНЮ ---
         if text.lower() in ['/start', 'привет', 'начать']:
             welcome_text = "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку на свой пост (или профиль), и я проверю, выполнил ли ты условия."
             send_msg(vk, peer_id, welcome_text)
@@ -573,12 +571,10 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
-        # --- АДМИНКА ---
         if is_admin(user_id) and text.startswith('/'):
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        # --- ОБРАБОТКА ССЫЛОК ---
         if chat_type != 'private':
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             if not link_match:
@@ -588,21 +584,26 @@ def process_message(vk, event):
             
             clean_link = link_match.group(2)
 
-            # ЗАГЛУШКА ДЛЯ НЕРАБОЧИХ ЧАТОВ
             if chat_type != 'subscribe':
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
                 except Exception as e: logger.error(f"Ошибка удаления в заглушке: {e}")
                 send_msg(vk, peer_id, "🛠 Этот чат временно находится в разработке. Проверка лайков и репостов через VK ID недоступна. Пока работает только чат «Подписки».")
                 return
 
-            # Ограничение частоты
             now = time.time()
-            if user_id in last_cmd_time and now - last_cmd_time[user_id] < 30:
+            if user_id in last_cmd_time and now - last_cmd_time[user_id] < 5:
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
                 except Exception as e: logger.error(f"Ошибка удаления при флуде: {e}")
-                send_msg(vk, peer_id, "❌ Не так быстро! Подождите 30 секунд перед следующей проверкой.")
+                send_msg(vk, peer_id, "❌ Не так быстро! Подождите 5 секунд перед следующей проверкой.")
                 return
             last_cmd_time[user_id] = now
+
+            task_count = db_exec("SELECT COUNT(*) FROM task_queue WHERE status = 'pending'", fetch=True)[0][0]
+            if task_count > 100:
+                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
+                except Exception as e: logger.error(f"Ошибка удаления при перегрузке: {e}")
+                send_msg(vk, peer_id, "⚠️ Сейчас очень много заявок. Пожалуйста, подождите пару минут и попробуйте снова.")
+                return
 
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
 
@@ -627,7 +628,6 @@ def process_message(vk, event):
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
             except Exception as e: logger.error(f"Ошибка удаления перед проверкой: {e}")
 
-            # Вывод приветствия с именем чата и предупреждением
             chat_name = CHAT_NAMES.get(chat_type, "Неизвестный чат")
             welcome_msg = (
                 f"🧪 Добро пожаловать в чат {chat_name}! 🧪\n\n"
@@ -687,11 +687,18 @@ def main():
     vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
     
     threading.Thread(target=cleanup_and_vip_checker, daemon=True).start()
-    threading.Thread(target=worker_loop, args=(vk_session,), daemon=True).start()
+    
+    for _ in range(3):
+        threading.Thread(target=worker_loop, args=(vk_session,), daemon=True).start()
     
     flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
 
     vk = vk_session.get_api()
     
-    while
+    while True:
+        try:
+            longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
+            logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ ===")
+            for event in longpoll.listen():
+                if event.type == VkBotEventType.MESSAGE_NEW:
