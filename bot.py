@@ -1,4 +1,3 @@
-import os
 import vk_api
 import json
 import sqlite3
@@ -12,6 +11,8 @@ import hashlib
 import base64
 import requests
 import sys
+import uuid
+import os
 from flask import Flask, request
 from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
@@ -31,16 +32,18 @@ logger.info("--- ИНИЦИАЛИЗАЦИЯ ПРОГРАММЫ ---")
 # =====================================================================
 # НАСТРОЙКИ
 # =====================================================================
+# ВСТАВЬТЕ ВАШИ ТОКЕНЫ И ID ЗДЕСЬ (или настройте переменные на Amvera)
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
+# Настройки VK ID (Из вашего кабинета id.vk.ru)
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
 
-# Убедитесь, что этот адрес ТОЧНО совпадает с настройками вашего приложения в VK ID!
-REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://vkkot-xagen-redandr93.msk1.amvera.tech/callback')
+# ССЫЛКА ЖЕСТКО ЗАФИКСИРОВАНА (Больше не нужно ничего вводить)
+REDIRECT_URI = "https://vkbot-xagen-redandr93.msk1.amvera.tech/callback"
 
 CHAT_NAMES = {
     'like': 'Лайки 15/5 |Хаген',
@@ -80,7 +83,7 @@ def init_db():
         c.execute('''CREATE TABLE IF NOT EXISTS user_tokens 
                      (user_id INTEGER PRIMARY KEY, access_token TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS auth_sessions 
-                     (user_id INTEGER PRIMARY KEY, code_verifier TEXT)''')
+                     (user_id INTEGER PRIMARY KEY, code_verifier TEXT, device_id TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS admins 
                      (user_id INTEGER PRIMARY KEY)''')
         c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
@@ -125,7 +128,9 @@ def generate_pkce():
 
 def get_auth_url(user_id):
     verifier, challenge = generate_pkce()
-    db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier) VALUES (?, ?)", (user_id, verifier))
+    device_id = str(uuid.uuid4())
+    
+    db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier, device_id) VALUES (?, ?, ?)", (user_id, verifier, device_id))
     
     url = (
         f"https://id.vk.ru/authorize?"
@@ -134,40 +139,40 @@ def get_auth_url(user_id):
         f"redirect_uri={REDIRECT_URI}&"
         f"scope=wall,friends,groups,offline&"
         f"state={user_id}&"
+        f"device_id={device_id}&"
         f"code_challenge={challenge}&"
         f"code_challenge_method=S256"
     )
     return url
 
 # =====================================================================
-# ВЕБ-СЕРВЕР FLASK
+# ВЕБ-СЕРВЕР FLASK (СЛУШАЕТ CALLBACK ОТ ВК)
 # =====================================================================
 app = Flask(__name__)
-app.url_map.strict_slashes = False  # <--- ДОБАВИТЬ ВОТ ЭТУ СТРОКУ
 
 @app.route('/')
 def index():
     return "Bot is running!"
 
-# Тестовый маршрут, чтобы проверить, работает ли Flask вообще
-@app.route('/test')
-def test_route():
-    return "Flask is working correctly!"
-
-@app.route('/callback')
+@app.route('/callback', methods=['GET', 'POST'])
 def callback():
     logger.info("=== ПОЛУЧЕН ЗАПРОС НА /CALLBACK ===")
-    code = request.args.get('code')
-    user_id = request.args.get('state')
-    device_id = request.args.get('device_id')
+    code = request.args.get('code') or request.form.get('code')
+    user_id = request.args.get('state') or request.form.get('state')
+    device_id = request.args.get('device_id') or request.form.get('device_id')
     
     if not code or not user_id:
         return "Ошибка: нет кода или ID пользователя", 400
         
-    session = db_exec("SELECT code_verifier FROM auth_sessions WHERE user_id = ?", (user_id,), fetch=True)
+    session = db_exec("SELECT code_verifier, device_id FROM auth_sessions WHERE user_id = ?", (user_id,), fetch=True)
     if not session:
         return "Ошибка: сессия авторизации не найдена", 400
+    
     code_verifier = session[0][0]
+    saved_device_id = session[0][1]
+    
+    if not device_id:
+        device_id = saved_device_id
 
     token_url = "https://id.vk.ru/oauth2/auth"
     payload = {
@@ -181,7 +186,6 @@ def callback():
     }
     
     try:
-        logger.info("Отправка запроса на получение токена...")
         response = requests.post(token_url, data=payload, timeout=10)
         res_data = response.json()
         
@@ -210,16 +214,15 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    # Аmvera требует, чтобы приложение слушало порт из переменной окружения PORT
-    port = int(os.environ.get("PORT", 80))
-    logger.info(f"=== ВЕБ-СЕРВЕР FLASK ЗАПУСКАЕТСЯ НА ПОРТУ {port} ===")
+    port = int(os.environ.get("PORT", 8080))
+    logger.info(f"=== FLASK ЗАПУЩЕН НА ПОРТУ {port} ===")
     try:
         app.run(host='0.0.0.0', port=port, threaded=True)
     except Exception as e:
         logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА FLASK: {e}")
 
 # =====================================================================
-# ЗАЩИТА ОТ ЛИМИТОВ ВК (RATE LIMITER - 0.5 СЕК)
+# ЗАЩИТА ОТ ЛИМИТОВ ВК (RATE LIMITER)
 # =====================================================================
 API_LOCK = threading.Lock()
 LAST_API_CALL_TIME = 0
@@ -241,7 +244,7 @@ def safe_api_call(api_method, **kwargs):
             LAST_API_CALL_TIME = time.time()
 
 # =====================================================================
-# ФУНКЦИИ ПРОВЕРКИ (УМНЫЕ)
+# ФУНКЦИИ ПРОВЕРКИ
 # =====================================================================
 def get_api(user_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
@@ -295,7 +298,7 @@ def check_action(user_id, chat_type, target_link):
     return True
 
 # =====================================================================
-# ЛОГИКА ОЧЕРЕДИ И ПРОВЕРКИ
+# ЛОГИКА ОЧЕРЕДИ
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     table_q = f"queue_{chat_type}"
@@ -359,8 +362,6 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
         else:
             if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
                 db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
-            else:
-                db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
 
     except Exception as e:
         logger.error(f"[ПРОВЕРКА] Ошибка: {e}")
@@ -390,7 +391,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             send_msg(vk, peer_id, f"✅ {target_id} удален из админов.")
         except: send_msg(vk, peer_id, "❌ Формат: /deladmin ID")
         
-    elif text.lower() == '/queue' or text.lower() == 'очередь':
+    elif text.lower() == '/queue':
         if chat_type == 'private': return send_msg(vk, peer_id, "❌ Только в чатах.")
         items = db_exec(f"SELECT id, link FROM queue_{chat_type} ORDER BY id ASC LIMIT 10", fetch=True)
         msg = "📋 Очередь:\n" + "\n".join([f"{i+1}. {item[1]}" for i, item in enumerate(items)])
@@ -403,7 +404,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             send_msg(vk, peer_id, f"✅ Удалено.")
         except: send_msg(vk, peer_id, "❌ Формат: /del 1")
         
-    elif text.lower() == '/vip' or text.lower() == 'вип очередь':
+    elif text.lower() == '/vip':
         if chat_type == 'private': return send_msg(vk, peer_id, "❌ Только в чатах.")
         items = db_exec(f"SELECT id, link FROM vip_{chat_type} ORDER BY id ASC", fetch=True)
         msg = "💎 VIP:\n" + "\n".join([f"{i+1}. {item[1]}" for i, item in enumerate(items)])
