@@ -256,7 +256,6 @@ def safe_api_call(api_method, **kwargs):
 # ФУНКЦИИ ПРОВЕРКИ И ССЫЛОК
 # =====================================================================
 def resolve_link(vk_api_instance, link):
-    # Превращает короткую ссылку в club/public ID
     match = re.search(r'vk\.(com|ru)/([a-zA-Z0-9_]+)', link)
     if match:
         screen_name = match.group(2)
@@ -347,6 +346,13 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
                     send_msg(vk, peer_id, f"❌ Вы сможете добавить новую ссылку только после того, как выйдут 5 чужих (осталось: {5 - new_links_count}).")
                     return False
 
+    # Очередь максимум 15. Если 15, удаляем первую (сдвигаем)
+    count = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
+    if count >= 15:
+        oldest = db_exec(f"SELECT id FROM {table_q} ORDER BY id ASC LIMIT 1", fetch=True)
+        if oldest:
+            db_exec(f"DELETE FROM {table_q} WHERE id = ?", (oldest[0][0],))
+
     db_exec(f"INSERT INTO {table_q} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
     send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n{link}\n\nЖдем вашу активность через 5 публикаций.")
     return True
@@ -374,7 +380,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
 
         if failed_vip:
             error_text = "❌ Вы не выполнили условия VIP:\n\n"
-            for fail_link in failed_vip[:5]:
+            for fail_link in failed_vip[:10]:
                 error_text += f"— {fail_link}\n"
             error_text += "\nСделайте это и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
@@ -393,7 +399,7 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
 
         if failed_queue:
             error_text = "❌ Осталось выполнить условия для:\n\n"
-            for fail_link in failed_queue[:5]:
+            for fail_link in failed_queue[:10]:
                 error_text += f"— {fail_link}\n"
             error_text += "\nСделайте это и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
@@ -422,7 +428,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         try:
             target_id = int(parts[1])
             db_exec("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (target_id,))
-            send_msg(vk, peer_id, f"✅ {target_id} добавлен в админы.")
+            send_msg(vk, peer_id, f"✅ Успешно. {target_id} добавлен в админы.")
         except: send_msg(vk, peer_id, "❌ Формат: /addadmin ID")
     
     elif cmd == '/deladmin':
@@ -432,7 +438,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
                 send_msg(vk, peer_id, "❌ Главного админа удалить нельзя.")
                 return
             db_exec("DELETE FROM admins WHERE user_id = ?", (target_id,))
-            send_msg(vk, peer_id, f"✅ {target_id} удален из админов.")
+            send_msg(vk, peer_id, f"✅ Успешно. {target_id} удален из админов.")
         except: send_msg(vk, peer_id, "❌ Формат: /deladmin ID")
         
     elif cmd == '/queue':
@@ -447,7 +453,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         try:
             q_id = int(parts[1])
             db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (q_id,))
-            send_msg(vk, peer_id, f"✅ Ссылка {q_id} удалена из очереди.")
+            send_msg(vk, peer_id, f"✅ Успешно. Ссылка {q_id} удалена из очереди.")
         except: send_msg(vk, peer_id, "❌ Формат: /del ID")
         
     elif cmd == '/vip':
@@ -463,7 +469,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             days = int(parts[2]) if len(parts) > 2 else 0
             expires = int(time.time()) + (days * 86400) if days > 0 else 0
             db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
-            send_msg(vk, peer_id, f"✅ VIP добавлен.")
+            send_msg(vk, peer_id, f"✅ Успешно. VIP добавлен.")
         except: send_msg(vk, peer_id, "❌ Формат: /addvip ССЫЛКА ДНИ")
 
     elif cmd == '/delvip':
@@ -471,8 +477,13 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         try:
             v_id = int(parts[1])
             db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (v_id,))
-            send_msg(vk, peer_id, f"✅ VIP {v_id} удален.")
+            send_msg(vk, peer_id, f"✅ Успешно. VIP {v_id} удален.")
         except: send_msg(vk, peer_id, "❌ Формат: /delvip ID")
+
+    elif cmd == '/clear':
+        if chat_type == 'private': return send_msg(vk, peer_id, "❌ Только в чатах.")
+        db_exec(f"DELETE FROM queue_{chat_type}")
+        send_msg(vk, peer_id, "✅ Успешно. Очередь полностью очищена.")
 
 # =====================================================================
 # ОСНОВНОЙ ОБРАБОТЧИК
@@ -536,8 +547,7 @@ def process_message(vk, event):
 
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
             
-            # Убираем мусор из ссылки
-            clean_link = re.sub(r'\s+.*', '', text) # берем только первое слово
+            clean_link = re.sub(r'\s+.*', '', text)
 
             if not has_token:
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
