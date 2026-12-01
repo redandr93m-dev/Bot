@@ -38,6 +38,8 @@ ADMIN_LINK = "https://vk.com/id1120837312"
 
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
+
+# Убедитесь, что этот адрес ТОЧНО совпадает с настройками вашего приложения в VK ID!
 REDIRECT_URI = os.environ.get('REDIRECT_URI', 'https://vkkot-xagen-redandr93.msk1.amvera.tech/callback')
 
 CHAT_NAMES = {
@@ -56,7 +58,6 @@ CHATS_CONFIG = {
     2000000010: 'friend' 
 }
 
-# ССЫЛКИ НА ВСЕ ЧАТЫ (Друзья обновлены)
 CHAT_LINKS = {
     'like': ['https://vk.me/join/rJDuS4jvI3O1lL1W2Tj7fZ4tEdgDq4bHqjU='],
     'repost': ['https://vk.me/join/AZQ1dxJeLipXrs/3Re7J7/L7'],
@@ -82,7 +83,6 @@ def init_db():
                      (user_id INTEGER PRIMARY KEY, code_verifier TEXT)''')
         c.execute('''CREATE TABLE IF NOT EXISTS admins 
                      (user_id INTEGER PRIMARY KEY)''')
-        # Добавляем главного админа
         c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
         
         for chat_type in CHATS_CONFIG.values():
@@ -148,6 +148,11 @@ app = Flask(__name__)
 def index():
     return "Bot is running!"
 
+# Тестовый маршрут, чтобы проверить, работает ли Flask вообще
+@app.route('/test')
+def test_route():
+    return "Flask is working correctly!"
+
 @app.route('/callback')
 def callback():
     logger.info("=== ПОЛУЧЕН ЗАПРОС НА /CALLBACK ===")
@@ -175,6 +180,7 @@ def callback():
     }
     
     try:
+        logger.info("Отправка запроса на получение токена...")
         response = requests.post(token_url, data=payload, timeout=10)
         res_data = response.json()
         
@@ -203,7 +209,8 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    port = 80
+    # Аmvera требует, чтобы приложение слушало порт из переменной окружения PORT
+    port = int(os.environ.get("PORT", 80))
     logger.info(f"=== ВЕБ-СЕРВЕР FLASK ЗАПУСКАЕТСЯ НА ПОРТУ {port} ===")
     try:
         app.run(host='0.0.0.0', port=port, threaded=True)
@@ -243,10 +250,10 @@ def get_api(user_id):
 
 def check_action(user_id, chat_type, target_link):
     api = get_api(user_id)
-    if not api: return None # Нет токена
+    if not api: return None
 
     m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', target_link)
-    if not m: return True # Не распознали ссылку, пропускаем
+    if not m: return True
     o_type = m.group(1)
     owner = int(m.group(2))
     item = int(m.group(3)) if m.group(3) else 0
@@ -276,12 +283,11 @@ def check_action(user_id, chat_type, target_link):
             res = safe_api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
             return res == 1
         elif chat_type == 'friend':
-            # В друзьях ссылка на профиль (id12345 или просто 12345)
             target_id = abs(owner) if o_type in ['id', 'public'] else owner
             if target_id > 0:
                 res = safe_api_call(api.friends.areFriends, user_ids=target_id, user_id=user_id)
                 return res and res[0].get('friend_status') in [2, 3]
-            return True # Если это не профиль, хз что проверять
+            return True
     except Exception as e:
         logger.error(f"Ошибка проверки: {e}")
         return False
@@ -308,13 +314,12 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
     try:
-        if not is_retry: time.sleep(30) # Время на действия, если не перепроверка
+        if not is_retry: time.sleep(30)
         
         link_row = db_exec(f"SELECT link FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,), fetch=True)
         if not link_row: return
         user_link = link_row[0][0]
         
-        # 1. Собираем VIP и очередь
         vip_items = db_exec(f"SELECT link FROM vip_{chat_type}", fetch=True)
         queue_items = db_exec(f"SELECT link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id ASC LIMIT 15", (user_id,), fetch=True)
         
@@ -326,8 +331,9 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
             return
 
         failed_targets = []
+        has_token = True
+        
         for target in targets:
-            # check_action вернет True (выполнено/не ссылка/удалено), False (не выполнено), None (нет токена)
             result = check_action(user_id, chat_type, target)
             
             if result is None:
@@ -335,25 +341,21 @@ def check_verify_background(vk, peer_id, chat_type, user_id, is_retry=False):
                 break
             elif result == False:
                 failed_targets.append(target)
-            # Если True - просто идем дальше
 
-        if failed_targets:
-            has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
-            if not has_token:
-                auth_url = get_auth_url(user_id)
-                kb = VkKeyboard(inline=True)
-                kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
-                send_msg(vk, peer_id, "⚠️ Для проверки нужно 1 раз авторизоваться. Нажмите кнопку ниже и пришлите ссылку заново:", keyboard=kb)
-            else:
-                error_text = "❌ Осталось выполнить условия для:\n\n"
-                for fail_link in failed_targets[:5]: # Показываем первые 5
-                    error_text += f"— {fail_link}\n"
-                error_text += "\nСделайте это и пришлите ссылку заново."
-                send_msg(vk, peer_id, error_text)
-            
+        if not has_token:
+            auth_url = get_auth_url(user_id)
+            kb = VkKeyboard(inline=True)
+            kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
+            send_msg(vk, peer_id, "⚠️ Для проверки нужно 1 раз авторизоваться. Нажмите кнопку ниже и пришлите ссылку заново:", keyboard=kb)
+            db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
+        elif failed_targets:
+            error_text = "❌ Осталось выполнить условия для:\n\n"
+            for fail_link in failed_targets[:5]:
+                error_text += f"— {fail_link}\n"
+            error_text += "\nСделайте это и пришлите ссылку заново."
+            send_msg(vk, peer_id, error_text)
             db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
         else:
-            # Всё выполнено
             if add_to_queue(vk, peer_id, chat_type, user_id, user_link):
                 db_exec(f"DELETE FROM pending_verify_{chat_type} WHERE user_id = ?", (user_id,))
             else:
@@ -446,7 +448,6 @@ def process_message(vk, event):
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        # Кнопка "Наши чаты"
         if 'наши чаты' in text.lower():
             kb = VkKeyboard(inline=True)
             for c_type, links in CHAT_LINKS.items():
@@ -464,16 +465,9 @@ def process_message(vk, event):
                 except: pass
                 return
 
-            # Проверяем, есть ли токен
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
             
-            # Записываем ссылку в буфер (pending)
             db_exec(f"INSERT OR REPLACE INTO pending_verify_{chat_type} (user_id, link, start_time) VALUES (?, ?, ?)", (user_id, text, int(time.time())))
-            
-            # Удаляем сообщение пользователя (чтобы не мусорить), КРОМЕ случаев, когда это повторная успешная проверка
-            # (логика такая: если он прислал ссылку, а мы ее удаляем и просим авторизоваться, или прислали список ошибок - сообщение удаляем)
-            # А если все хорошо - оставляем. 
-            # Т.к. мы не знаем заранее, хорошо или нет, мы удаляем его сразу, а если хорошо - бот ОТПРАВИТ его от себя.
             
             if not has_token:
                 try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
@@ -484,7 +478,6 @@ def process_message(vk, event):
                 send_msg(vk, peer_id, "⚠️ Вы первый раз кидаете ссылку. Мне нужно ваше разрешение.\n\n1. Нажмите кнопку ниже\n2. Разрешите доступ\n3. Пришлите ссылку еще раз", keyboard=kb)
                 return
 
-            # Удаляем сообщение пользователя
             try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
             except: pass
 
