@@ -71,11 +71,15 @@ CHAT_LINKS = {
 # =====================================================================
 # БАЗА ДАННЫХ
 # =====================================================================
-DB_PATH = '/data/bot.db' if os.path.exists('/data') else 'bot.db'
+# Жестко прописываем путь в /data, так как Amvera может глючить с os.path.exists
+DB_PATH = '/data/bot.db'
 DB_LOCK = threading.Lock()
 
 def init_db():
     logger.info("--- ПРОВЕРКА БАЗЫ ДАННЫХ ---")
+    # Создаем папку, если ее нет (на всякий случай)
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    
     with DB_LOCK:
         conn = sqlite3.connect(DB_PATH, timeout=10)
         c = conn.cursor()
@@ -105,6 +109,8 @@ def db_exec(query, params=(), fetch=False):
             c.execute(query, params)
             if fetch: return c.fetchall()
             conn.commit()
+        except Exception as e:
+            logger.error(f"ОШИБКА БАЗЫ ДАННЫХ: {e}")
         finally:
             conn.close()
 
@@ -160,15 +166,20 @@ def callback():
     user_id = request.args.get('state') or request.form.get('state')
     device_id = request.args.get('device_id') or request.form.get('device_id')
     
+    logger.info(f"DEBUG CALLBACK: Пришли данные -> code: {code}, user_id: {user_id}, device_id: {device_id}")
+    
     if not code or not user_id:
+        logger.error(f"DEBUG ERROR: Нет кода ({code}) или ID ({user_id})")
         return "Ошибка: нет кода или ID пользователя", 400
         
     session = db_exec("SELECT code_verifier, device_id FROM auth_sessions WHERE user_id = ?", (user_id,), fetch=True)
     if not session:
+        logger.error(f"DEBUG ERROR: Сессия для user_id {user_id} не найдена в базе!")
         return "Ошибка: сессия авторизации не найдена", 400
     
     code_verifier = session[0][0]
     saved_device_id = session[0][1]
+    logger.info(f"DEBUG SUCCESS: Сессия найдена! code_verifier={code_verifier}")
     
     if not device_id:
         device_id = saved_device_id
@@ -187,11 +198,16 @@ def callback():
     try:
         response = requests.post(token_url, data=payload, timeout=10)
         res_data = response.json()
+        logger.info(f"DEBUG VK RESPONSE: {res_data}")
         
         if 'access_token' in res_data:
             token = res_data['access_token']
+            logger.info(f"DEBUG: Получен токен для {user_id}: {token[:10]}...")
             db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
             db_exec("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+            
+            check = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
+            logger.info(f"DEBUG: Проверка из базы сразу после записи: {check}")
             
             vk_bot = vk_api.VkApi(token=VK_TOKEN).get_api()
             
@@ -213,7 +229,6 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    # ВАЖНО: Порт 80, чтобы совпадало с amvera.yml
     port = int(os.environ.get("PORT", 80))
     logger.info(f"=== FLASK ЗАПУЩЕН НА ПОРТУ {port} ===")
     try:
@@ -248,9 +263,14 @@ def safe_api_call(api_method, **kwargs):
 # =====================================================================
 def get_api(user_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
-    if not token_row: return None
-    try: return vk_api.VkApi(token=token_row[0][0]).get_api()
-    except: return None
+    if not token_row: 
+        logger.warning(f"В БАЗЕ НЕТ ТОКЕНА ДЛЯ {user_id}")
+        return None
+    try: 
+        return vk_api.VkApi(token=token_row[0][0]).get_api()
+    except Exception as e: 
+        logger.error(f"ОШИБКА ИНИЦИАЛИЗАЦИИ ТОКЕНА: {e}")
+        return None
 
 def check_action(user_id, chat_type, target_link):
     api = get_api(user_id)
