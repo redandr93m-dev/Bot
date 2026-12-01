@@ -32,17 +32,16 @@ logger.info("--- ИНИЦИАЛИЗАЦИЯ ПРОГРАММЫ ---")
 # =====================================================================
 # НАСТРОЙКИ
 # =====================================================================
-# ВСТАВЬТЕ ВАШИ ТОКЕНЫ И ID ЗДЕСЬ (или настройте переменные на Amvera)
 VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
-# Настройки VK ID (Из вашего кабинета id.vk.ru)
+# VK ID
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
 
-# ССЫЛКА ЖЕСТКО ЗАФИКСИРОВАНА (Больше не нужно ничего вводить)
+# Коллбэк
 REDIRECT_URI = "https://vkbot-xagen-redandr93.msk1.amvera.tech/callback"
 
 CHAT_NAMES = {
@@ -146,7 +145,7 @@ def get_auth_url(user_id):
     return url
 
 # =====================================================================
-# ВЕБ-СЕРВЕР FLASK (СЛУШАЕТ CALLBACK ОТ ВК)
+# ВЕБ-СЕРВЕР FLASK
 # =====================================================================
 app = Flask(__name__)
 
@@ -214,7 +213,8 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    port = int(os.environ.get("PORT", 8080))
+    # ВАЖНО: Порт 80, чтобы совпадало с amvera.yml
+    port = int(os.environ.get("PORT", 80))
     logger.info(f"=== FLASK ЗАПУЩЕН НА ПОРТУ {port} ===")
     try:
         app.run(host='0.0.0.0', port=port, threaded=True)
@@ -222,7 +222,7 @@ def run_flask():
         logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА FLASK: {e}")
 
 # =====================================================================
-# ЗАЩИТА ОТ ЛИМИТОВ ВК (RATE LIMITER)
+# ЗАЩИТА ОТ ЛИМИТОВ ВК
 # =====================================================================
 API_LOCK = threading.Lock()
 LAST_API_CALL_TIME = 0
@@ -446,8 +446,10 @@ def process_message(vk, event):
                 except: pass
             return
 
-        if is_admin(user_id) and text.startswith('/'):
-            handle_admin_command(vk, peer_id, user_id, text, chat_type)
+        # --- ПРИВЕТСТВИЕ И МЕНЮ ---
+        if text.lower() in ['/start', 'привет', 'начать']:
+            welcome_text = "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку на свой пост (или профиль), и я проверю, выполнил ли ты условия."
+            send_msg(vk, peer_id, welcome_text)
             return
 
         if 'наши чаты' in text.lower():
@@ -459,6 +461,12 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
+        # --- АДМИНКА ---
+        if is_admin(user_id) and text.startswith('/'):
+            handle_admin_command(vk, peer_id, user_id, text, chat_type)
+            return
+
+        # --- ОБРАБОТКА ССЫЛОК ---
         m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', text)
         
         if chat_type != 'private':
