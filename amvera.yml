@@ -2,11 +2,11 @@ meta:
   environment: python
   toolchain:
     name: pip
-    version: 3.10
+    version: "3.10"
 
 build:
   requirementsPath: requirements.txt
 
 run:
-  scriptName: bot.py
+  command: python -u bot.py
   containerPort: 80
