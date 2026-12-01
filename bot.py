@@ -17,13 +17,13 @@ from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
 # =====================================================================
-# НАСТРОЙКА ЛОГИРОВАНИЯ (ВЫВОДИМ В КОНСОЛЬ, ЧТОБЫ ВИДЕТЬ В AMVERA)
+# НАСТРОЙКА ЛОГИРОВАНИЯ
 # =====================================================================
 logging.basicConfig(
     level=logging.INFO,
     format='[%(asctime)s] %(levelname)s: %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
-    stream=sys.stdout  # Явно указываем вывод в консоль
+    stream=sys.stdout
 )
 logger = logging.getLogger(__name__)
 logger.info("--- ИНИЦИАЛИЗАЦИЯ ПРОГРАММЫ ---")
@@ -134,7 +134,7 @@ def get_auth_url(user_id):
     return url
 
 # =====================================================================
-# ВЕБ-СЕРВЕР FLASK
+# ВЕБ-СЕРВЕР FLASK (ПОРТ 80)
 # =====================================================================
 app = Flask(__name__)
 
@@ -190,7 +190,8 @@ def callback():
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
-    port = 8080
+    # ИЗМЕНЕНО НА 80 ПОРТ
+    port = 80
     logger.info(f"=== ВЕБ-СЕРВЕР FLASK ЗАПУСКАЕТСЯ НА ПОРТУ {port} ===")
     try:
         app.run(host='0.0.0.0', port=port, threaded=True)
