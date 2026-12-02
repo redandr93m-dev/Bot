@@ -234,9 +234,8 @@ def callback():
             db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
             logger.info(f"[CALLBACK] Токен успешно сохранен для {user_id}")
             
-            vk_bot = create_vk_api().get_api() 
-            send_msg(vk_bot, user_id, f"✅ Авторизация успешна!\n\n⚠️ Обязательно добавьте админа в друзья: {ADMIN_LINK}\n\nПришлите ссылку еще раз.")
-            return "✅ Авторизация прошла успешно! Вернитесь в ВК."
+            # Убрали отправку в ЛС, теперь просто возвращаем успешный ответ
+            return "✅ Авторизация прошла успешно! Вернитесь в ВК и пришлите ссылку еще раз."
         else:
             logger.error("[CALLBACK] Ошибка VK ID")
             return f"Ошибка VK ID: {res_data.get('error_description', 'Неизвестно')}", 400
@@ -333,10 +332,12 @@ def check_action(user_id, chat_type, target_link):
             return False
         elif chat_type == 'friend':
             target_id = abs(owner) if o_type in ['id', 'public'] else owner
+            if target_id == user_id:
+                return True # Себя не проверяем
             if target_id > 0:
                 res = safe_api_call(api.friends.areFriends, user_ids=target_id, user_id=user_id)
                 if res == "ERROR_1051": return "ERROR_1051"
-                # ИЗМЕНЕНО: теперь засчитываем и отправленную заявку (1)
+                # Засчитываем заявку (1) и дружбу (2, 3)
                 return res and res[0].get('friend_status') in [1, 2, 3]
             return False
     except Exception as e:
@@ -401,8 +402,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
         if vip_items:
             for item in vip_items:
                 result = check_action(user_id, chat_type, item[1])
-                if result is None or result == "ERROR_1051": 
-                    logger.warning(f"[TASK {task_id}] Ошибка токена на VIP {item[1]}")
+                
+                if result is None: 
+                    logger.warning(f"[TASK {task_id}] Токен истек на VIP {item[1]}")
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
@@ -410,17 +412,22 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
+                elif result == "ERROR_1051":
+                    logger.warning(f"[TASK {task_id}] ВК не может проверить VIP {item[1]} (1051). Пропускаем.")
+                    continue
                 elif result == False: 
                     failed_vip.append(item[1])
                     logger.info(f"[TASK {task_id}] Не выполнена VIP {item[1]}")
 
         if failed_vip:
-            error_text = f"👤 [id{user_id}|Вы], Вы взаимно не подписались на группы выше:\n\n"
+            error_text = f"👤 [id{user_id}|Вы], Вы не выполнили условия VIP:\n\n"
             for idx, fail_link in enumerate(failed_vip, start=1):
                 clean_name = fail_link.replace("https://vk.com/", "@").replace("https://vk.ru/", "@")
                 error_text += f"{idx}. {clean_name}\n"
             
-            error_text += "\n⏳ На выполнение: - 7 мин.\nПосле выполнения опубликуйте ссылку на свою ГРУППУ.\n"
+            error_text += "\n⏳ На выполнение: - 7 мин.\n"
+            if chat_type == 'friend':
+                error_text += "⚠️ Важно: Ваш профиль должен быть открыт, а список друзей доступен для проверки!\n"
             error_text += "\n" + "="*35 + "\n\n"
             error_text += f"✔ По услуге VIP, или ХОЧЕШЬ в свой чат такого же БОТА ({BOT_NAME}), писать в личку админу:\n👉 {ADMIN_LINK}"
             
@@ -434,8 +441,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
         if queue_items:
             for item in queue_items:
                 result = check_action(user_id, chat_type, item[1])
-                if result is None or result == "ERROR_1051":
-                    logger.warning(f"[TASK {task_id}] Ошибка токена на очереди {item[1]}")
+                
+                if result is None:
+                    logger.warning(f"[TASK {task_id}] Токен истек на очереди {item[1]}")
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
@@ -443,6 +451,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
+                elif result == "ERROR_1051":
+                    logger.warning(f"[TASK {task_id}] ВК не может проверить профиль {item[1]} (1051). Пропускаем.")
+                    continue
                 elif result == False: 
                     failed_queue.append(item[1])
                     logger.info(f"[TASK {task_id}] Не выполнена очередь {item[1]}")
@@ -454,6 +465,8 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                 error_text += f"{idx}. {clean_name}\n"
             
             error_text += "\n⏳ На выполнение: - 7 мин.\nПосле выполнения опубликуйте ссылку на свою ГРУППУ.\n"
+            if chat_type == 'friend':
+                error_text += "⚠️ Важно: Ваш профиль должен быть открыт, а список друзей доступен для проверки!\n"
             error_text += "\n" + "="*35 + "\n\n"
             error_text += f"✔ По услуге VIP, или ХОЧЕШЬ в свой чат такого же БОТА ({BOT_NAME}), писать в личку админу:\n👉 {ADMIN_LINK}"
             
@@ -715,7 +728,11 @@ def cleanup_and_vip_checker():
                 if expired:
                     for item in expired:
                         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (item[0],))
-                        send_msg(vk_bot, ADMIN_ID, f"⚠️ VIP-ссылка (ID {item[0]}) в чате «{CHAT_NAMES[chat_type]}» истекла и удалена.")
+                        # Убрали отправку в ЛС админу, теперь пишем в тот же чат, где был VIP (ID беседы + тип)
+                        for peer_id, c_type in CHATS_CONFIG.items():
+                            if c_type == chat_type:
+                                send_msg(vk_bot, peer_id, f"⚠️ VIP-ссылка (ID {item[0]}) истекла и была удалена.")
+                                break
             
             time.sleep(3600)
         except Exception as e:
