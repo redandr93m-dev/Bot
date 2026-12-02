@@ -126,9 +126,15 @@ def create_vk_api(token=None, api_version='5.199'):
     session.mount('https://', adapter)
     session.mount('http://', adapter)
     
+    # Инициализация vk_api с нашей сессией
     vk = vk_api.VkApi(token=token or VK_TOKEN, api_version=api_version, session=session)
-    # Переопределяем таймаут по умолчанию для всех запросов
-    vk._session.request_timeout = 10
+    
+    # Безопасная установка таймаута (некоторые версии vk_api прячут сессию в _session)
+    if hasattr(vk, 'session'):
+        vk.session.request_timeout = 10
+    elif hasattr(vk, '_session'):
+        vk._session.request_timeout = 10
+    
     return vk
 
 def send_msg(vk, peer_id, text, keyboard=None, retries=3):
