@@ -280,13 +280,14 @@ def get_api(user_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
     if not token_row: return None
     try: 
-        # Возвращаем готовый API объект
         return create_vk_api(token=token_row[0][0]).get_api()
     except: return None
 
 def check_action(user_id, chat_type, target_link):
     api = get_api(user_id)
-    if not api: return "NO_TOKEN"
+    if not api: 
+        logger.warning(f"[CHECK] Нет API для {user_id}")
+        return "NO_TOKEN"
 
     m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', target_link)
     if not m: return True
@@ -317,7 +318,9 @@ def check_action(user_id, chat_type, target_link):
             return False
         elif chat_type == 'subscribe':
             if o_type in ['club', 'public'] or owner < 0:
+                logger.info(f"[CHECK] Проверяем подписку {user_id} на {abs(owner)}")
                 res = safe_api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
+                logger.info(f"[CHECK] Ответ ВК: {res}")
                 if res == "ERROR_1051": return "ERROR_1051"
                 return res == 1
             return False
@@ -328,7 +331,9 @@ def check_action(user_id, chat_type, target_link):
                 if res == "ERROR_1051": return "ERROR_1051"
                 return res and res[0].get('friend_status') in [2, 3]
             return True
-    except: return False
+    except Exception as e:
+        logger.error(f"[CHECK] Исключение при проверке {target_link}: {e}")
+        return False
     return True
 
 # =====================================================================
@@ -373,6 +378,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
         
         api = get_api(user_id)
         if not api: 
+            logger.warning(f"[TASK] Нет токена для {user_id}")
             auth_url = get_auth_url(user_id)
             kb = VkKeyboard(inline=True)
             kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
@@ -381,13 +387,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # Проверка VIP
+        logger.info(f"[TASK {task_id}] Начинаем проверку VIP")
         vip_items = db_exec(f"SELECT id, link FROM vip_{chat_type}", fetch=True)
         failed_vip = []
         if vip_items:
             for item in vip_items:
                 result = check_action(user_id, chat_type, item[1])
                 if result is None or result == "ERROR_1051": 
+                    logger.warning(f"[TASK {task_id}] Ошибка токена на VIP {item[1]}")
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
@@ -395,7 +402,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
-                elif result == False: failed_vip.append(item[1])
+                elif result == False: 
+                    failed_vip.append(item[1])
+                    logger.info(f"[TASK {task_id}] Не выполнена VIP {item[1]}")
 
         if failed_vip:
             error_text = f"[id{user_id}|Вы] ❌ не выполнили условия VIP:\n\n"
@@ -405,13 +414,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # Проверка Очереди
+        logger.info(f"[TASK {task_id}] Начинаем проверку ОЧЕРЕДИ")
         queue_items = db_exec(f"SELECT id, link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id ASC LIMIT 15", (user_id,), fetch=True)
         failed_queue = []
         if queue_items:
             for item in queue_items:
                 result = check_action(user_id, chat_type, item[1])
                 if result is None or result == "ERROR_1051":
+                    logger.warning(f"[TASK {task_id}] Ошибка токена на очереди {item[1]}")
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
@@ -419,7 +429,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
-                elif result == False: failed_queue.append(item[1])
+                elif result == False: 
+                    failed_queue.append(item[1])
+                    logger.info(f"[TASK {task_id}] Не выполнена очередь {item[1]}")
 
         if failed_queue:
             error_text = f"[id{user_id}|Вы] ❌ не выполнили условия очереди:\n\n"
@@ -429,17 +441,17 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
+        logger.info(f"[TASK {task_id}] Все проверки пройдены, добавляем в очередь")
         add_to_queue(vk, peer_id, chat_type, user_id, user_link)
         db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
 
     except Exception as e:
-        logger.error(f"[ВОРКЕР] Ошибка задачи {task_id}: {e}")
+        logger.error(f"[ВОРКЕР] Ошибка задачи {task_id}: {e}", exc_info=True)
         send_msg(vk, peer_id, f"[id{user_id}|Вы] ⚠️ Произошла ошибка при проверке. Попробуйте позже.")
         db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
 
 def worker_loop(worker_id):
     logger.info(f"--- ВОРКЕР {worker_id} ЗАПУЩЕН ---")
-    # ИСПРАВЛЕНО: добавлено .get_api()
     vk = create_vk_api().get_api()
     
     while True:
@@ -564,7 +576,6 @@ def process_message(vk, event):
         msg_id = msg['id']
         cmid = msg.get('conversation_message_id')
         
-        # Логируем каждое входящее сообщение
         logger.info(f"[ВХОДЯЩЕЕ] От {user_id} в {peer_id}: '{text}'")
 
         if peer_id in last_msg_ids and last_msg_ids[peer_id] == msg_id:
