@@ -412,9 +412,12 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
+                
+                # Если ВК не может проверить (1051) - считаем НЕВЫПОЛНЕННЫМ (как мы решили)
                 elif result == "ERROR_1051":
-                    logger.warning(f"[TASK {task_id}] ВК не может проверить VIP {item[1]} (1051). Пропускаем.")
-                    continue
+                    logger.warning(f"[TASK {task_id}] ВК не может проверить VIP {item[1]} (1051). Считаем невыполненным.")
+                    failed_vip.append(item[1])
+                    
                 elif result == False: 
                     failed_vip.append(item[1])
                     logger.info(f"[TASK {task_id}] Не выполнена VIP {item[1]}")
@@ -451,9 +454,12 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
+                
+                # Если ВК не может проверить (1051) - считаем НЕВЫПОЛНЕННЫМ
                 elif result == "ERROR_1051":
-                    logger.warning(f"[TASK {task_id}] ВК не может проверить профиль {item[1]} (1051). Пропускаем.")
-                    continue
+                    logger.warning(f"[TASK {task_id}] ВК не может проверить профиль {item[1]} (1051). Считаем невыполненным.")
+                    failed_queue.append(item[1])
+                    
                 elif result == False: 
                     failed_queue.append(item[1])
                     logger.info(f"[TASK {task_id}] Не выполнена очередь {item[1]}")
@@ -520,7 +526,9 @@ def is_admin(user_id):
 
 def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     try:
+        text = text.strip()
         parts = text.split()
+        if not parts: return
         cmd = parts[0].lower()
 
         if cmd == '/addadmin':
@@ -561,7 +569,13 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         elif cmd == '/addvip':
             if len(parts) < 2: return send_msg(vk, peer_id, "❌ Формат: /addvip ССЫЛКА ДНИ")
             link = parts[1]
-            days = int(parts[2]) if len(parts) > 2 else 0
+            days = 0
+            if len(parts) > 2:
+                try:
+                    days = int(parts[2])
+                except ValueError:
+                    pass 
+                    
             expires = int(time.time()) + (days * 86400) if days > 0 else 0
             db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
             send_msg(vk, peer_id, f"💎 VIP-ссылка успешно добавлена!")
@@ -728,7 +742,6 @@ def cleanup_and_vip_checker():
                 if expired:
                     for item in expired:
                         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (item[0],))
-                        # Убрали отправку в ЛС админу, теперь пишем в тот же чат, где был VIP (ID беседы + тип)
                         for peer_id, c_type in CHATS_CONFIG.items():
                             if c_type == chat_type:
                                 send_msg(vk_bot, peer_id, f"⚠️ VIP-ссылка (ID {item[0]}) истекла и была удалена.")
