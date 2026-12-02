@@ -41,7 +41,7 @@ ADMIN_LINK = "https://vk.com/id1120837312"
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
 
-# Коллбэк
+# Коллбэк (Убедитесь, что этот адрес совпадает с настройками в VK ID)
 REDIRECT_URI = "https://vkbot-xagen-redandr93.msk1.amvera.tech/callback"
 
 CHAT_NAMES = {
@@ -131,6 +131,14 @@ def send_msg(vk, peer_id, text, keyboard=None):
     except Exception as e: 
         logger.error(f"ОШИБКА ОТПРАВКИ: {e}")
 
+def delete_msg(vk, peer_id, cmid):
+    if not cmid: return
+    try:
+        vk.messages.delete(peer_id=peer_id, cmids=cmid, delete_for_all=1)
+    except Exception as e:
+        # Если бот не админ, ВК выдаст ошибку. Логируем и продолжаем.
+        logger.warning(f"Не удалось удалить сообщение (возможно, бот не админ): {e}")
+
 # =====================================================================
 # ФУНКЦИИ PKCE И VK ID
 # =====================================================================
@@ -162,10 +170,15 @@ def get_auth_url(user_id):
 # ВЕБ-СЕРВЕР FLASK
 # =====================================================================
 app = Flask(__name__)
+app.url_map.strict_slashes = False
 
 @app.route('/')
 def index():
     return "Bot is running!"
+
+@app.route('/test')
+def test_route():
+    return "Flask is working correctly!"
 
 @app.route('/callback', methods=['GET', 'POST'])
 def callback():
@@ -285,7 +298,7 @@ def get_api(user_id):
         return None
     try: 
         return vk_api.VkApi(token=token_row[0][0]).get_api()
-    except Exception as e: 
+    except Exception: 
         return None
 
 def check_action(user_id, chat_type, target_link):
@@ -303,6 +316,7 @@ def check_action(user_id, chat_type, target_link):
             res = safe_api_call(api.likes.isLiked, type='post', owner_id=owner, item_id=item, user_id=user_id)
             if res == "ERROR_1051": return "ERROR_1051"
             return res and res.get('liked', 0) == 1
+            
         elif chat_type == 'repost' and o_type == 'wall':
             res = safe_api_call(api.wall.get, owner_id=user_id, count=50, filter='reposts')
             if res == "ERROR_1051": return "ERROR_1051"
@@ -313,6 +327,7 @@ def check_action(user_id, chat_type, target_link):
                             if copy['owner_id'] == owner and copy['id'] == item:
                                 return True
             return False
+            
         elif chat_type == 'comment' and o_type == 'wall':
             res = safe_api_call(api.wall.getComments, owner_id=owner, post_id=item, count=100)
             if res == "ERROR_1051": return "ERROR_1051"
@@ -322,10 +337,16 @@ def check_action(user_id, chat_type, target_link):
                         text = re.sub(r'\[.*?\]', '', comment['text'])
                         if len(re.sub(r'[^\w\s]', '', text).split()) >= 3: return True
             return False
-        elif chat_type == 'subscribe' and owner < 0:
-            res = safe_api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
-            if res == "ERROR_1051": return "ERROR_1051"
-            return res == 1
+            
+        elif chat_type == 'subscribe':
+            # Проверяем, является ли ссылка сообществом (club, public или отрицательный ID)
+            if o_type in ['club', 'public'] or owner < 0:
+                group_id = abs(owner)
+                res = safe_api_call(api.groups.isMember, group_id=group_id, user_id=user_id)
+                if res == "ERROR_1051": return "ERROR_1051"
+                return res == 1
+            return False
+            
         elif chat_type == 'friend':
             target_id = abs(owner) if o_type in ['id', 'public'] else owner
             if target_id > 0:
@@ -333,6 +354,7 @@ def check_action(user_id, chat_type, target_link):
                 if res == "ERROR_1051": return "ERROR_1051"
                 return res and res[0].get('friend_status') in [2, 3]
             return True
+            
     except Exception as e:
         logger.error(f"Ошибка проверки: {e}")
         return False
@@ -374,12 +396,17 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                 db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        time.sleep(5) 
+        time.sleep(3) 
         
         send_msg(vk, peer_id, "⏳ Проверяю подписки, подождите...")
         
         api = get_api(user_id)
         if not api: 
+            # Если токена нет или он устарел, просим авторизоваться заново
+            auth_url = get_auth_url(user_id)
+            kb = VkKeyboard(inline=True)
+            kb.add_openlink_button('🔐 Авторизоваться заново', link=auth_url)
+            send_msg(vk, peer_id, "⚠️ Ваша сессия авторизации устарела. Пожалуйста, нажмите кнопку ниже и пришлите ссылку еще раз.", keyboard=kb)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
@@ -544,6 +571,7 @@ def process_message(vk, event):
         user_id = msg['from_id']
         text = msg.get('text', '').strip()
         msg_id = msg['id']
+        cmid = msg.get('conversation_message_id')
         
         if peer_id in last_msg_ids and last_msg_ids[peer_id] == msg_id:
             return
@@ -552,9 +580,8 @@ def process_message(vk, event):
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
 
         if not text: 
-            if chat_type != 'private':
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: logger.error(f"Ошибка удаления пустого сообщения: {e}")
+            if chat_type != 'private' and cmid:
+                delete_msg(vk, peer_id, cmid)
             return
 
         if text.lower() in ['/start', 'привет', 'начать']:
@@ -578,38 +605,56 @@ def process_message(vk, event):
         if chat_type != 'private':
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             if not link_match:
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: logger.error(f"Ошибка удаления не-ссылки: {e}")
+                if cmid:
+                    delete_msg(vk, peer_id, cmid)
                 return
             
             clean_link = link_match.group(2)
 
+            # --- ПРОВЕРКА ТИПА ССЫЛКИ И ЗАГЛУШКИ ---
+            m_type = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', clean_link)
+            if m_type:
+                link_kind = m_type.group(1)
+                
+                # 1. Если это чат ПОДПИСОК, а прислали пост/видео/клип
+                if chat_type == 'subscribe' and link_kind in ['wall', 'video', 'clip']:
+                    if cmid: delete_msg(vk, peer_id, cmid)
+                    send_msg(vk, peer_id, "⚠️ В этот чат нужно присылать ссылку на **сообщество** (например, `https://vk.com/club12345` или `https://vk.com/my_group`), а не на пост.")
+                    return
+                
+                # 2. Если это ДРУГОЙ чат, и прислали сообщество
+                if chat_type != 'subscribe' and link_kind in ['club', 'public']:
+                    if cmid: delete_msg(vk, peer_id, cmid)
+                    send_msg(vk, peer_id, "⚠️ В этот чат нужно присылать ссылку на **пост** (например, `https://vk.com/wall-123_456`).")
+                    return
+
+            # 3. ЗАГЛУШКА ДЛЯ ВСЕХ ЧАТОВ КРОМЕ ПОДПИСОК
             if chat_type != 'subscribe':
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: logger.error(f"Ошибка удаления в заглушке: {e}")
+                if cmid: delete_msg(vk, peer_id, cmid)
                 send_msg(vk, peer_id, "🛠 Этот чат временно находится в разработке. Проверка лайков и репостов через VK ID недоступна. Пока работает только чат «Подписки».")
                 return
+            # ---------------------------------------
 
             now = time.time()
             if user_id in last_cmd_time and now - last_cmd_time[user_id] < 5:
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: logger.error(f"Ошибка удаления при флуде: {e}")
+                if cmid:
+                    delete_msg(vk, peer_id, cmid)
                 send_msg(vk, peer_id, "❌ Не так быстро! Подождите 5 секунд перед следующей проверкой.")
                 return
             last_cmd_time[user_id] = now
 
             task_count = db_exec("SELECT COUNT(*) FROM task_queue WHERE status = 'pending'", fetch=True)[0][0]
             if task_count > 100:
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: logger.error(f"Ошибка удаления при перегрузке: {e}")
+                if cmid:
+                    delete_msg(vk, peer_id, cmid)
                 send_msg(vk, peer_id, "⚠️ Сейчас очень много заявок. Пожалуйста, подождите пару минут и попробуйте снова.")
                 return
 
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
 
             if not has_token:
-                try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-                except Exception as e: logger.error(f"Ошибка удаления при запросе токена: {e}")
+                if cmid:
+                    delete_msg(vk, peer_id, cmid)
                 auth_url = get_auth_url(user_id)
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
@@ -625,8 +670,8 @@ def process_message(vk, event):
 
             db_exec("INSERT INTO task_queue (user_id, peer_id, chat_type, link) VALUES (?, ?, ?, ?)", (user_id, peer_id, chat_type, clean_link))
 
-            try: vk.messages.delete(message_ids=msg_id, delete_for_all=1)
-            except Exception as e: logger.error(f"Ошибка удаления перед проверкой: {e}")
+            if cmid:
+                delete_msg(vk, peer_id, cmid)
 
             chat_name = CHAT_NAMES.get(chat_type, "Неизвестный чат")
             welcome_msg = (
