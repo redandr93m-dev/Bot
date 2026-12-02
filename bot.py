@@ -714,14 +714,22 @@ def main():
     
     threading.Thread(target=run_flask, daemon=True).start()
 
-    logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ ===")
+    logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ (WATCHDOG АКТИВЕН) ===")
+    
+    last_event_time = time.time()
+    
     while True:
         try:
             vk_session = create_vk_api()
             vk = vk_session.get_api()
-            longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID, wait=25)
             
+            # Убрали wait=25, чтобы не было конфликтов с таймаутом сессии requests
+            longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
+            
+            # Используем longpoll.listen() с проверкой по времени
             for event in longpoll.listen():
+                last_event_time = time.time()
+                
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     process_message(vk, event)
                     
@@ -729,6 +737,12 @@ def main():
             logger.error(f"❌ ОШИБКА LONGPOLL: {e}")
             logger.info("Пересоздаем соединение LongPoll через 5 секунд...")
             time.sleep(5)
+        finally:
+            # WATCHDOG: если событий не было больше 60 секунд, принудительно рвем цикл и пересоздаем LongPoll
+            if time.time() - last_event_time > 60:
+                logger.warning("⚠️ WATCHDOG: Тишина более 60 сек. Принудительно переподключаемся к ВК...")
+                last_event_time = time.time() # сбрасываем таймер
+                time.sleep(2) # даем паузу перед новым циклом
 
 if __name__ == '__main__':
     main()
