@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 # =====================================================================
-# НАСТРОЙКА ЛОГИРОВАНИЯ (Теперь логируем ВСЁ)
+# НАСТРОЙКА ЛОГИРОВАНИЯ
 # =====================================================================
 logging.basicConfig(
     level=logging.INFO,
@@ -280,7 +280,8 @@ def get_api(user_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
     if not token_row: return None
     try: 
-        return create_vk_api(token=token_row[0][0])
+        # Возвращаем готовый API объект
+        return create_vk_api(token=token_row[0][0]).get_api()
     except: return None
 
 def check_action(user_id, chat_type, target_link):
@@ -438,7 +439,8 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
 
 def worker_loop(worker_id):
     logger.info(f"--- ВОРКЕР {worker_id} ЗАПУЩЕН ---")
-    vk = create_vk_api()
+    # ИСПРАВЛЕНО: добавлено .get_api()
+    vk = create_vk_api().get_api()
     
     while True:
         try:
