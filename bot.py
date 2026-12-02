@@ -37,8 +37,11 @@ GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
 
+# VK ID
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
+
+# Коллбэк (Убедитесь, что этот адрес совпадает с настройками в VK ID)
 REDIRECT_URI = "https://vkbot-xagen-redandr93.msk1.amvera.tech/callback"
 
 CHAT_NAMES = {
@@ -334,7 +337,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # Отправляем сообщение, чтобы пользователь не думал, что бот завис
         send_msg(vk, peer_id, "⏳ Принято! Проверяю ваши подписки, ожидайте (это займет около 5-10 секунд)...")
         time.sleep(4) 
         
@@ -399,7 +401,7 @@ def worker_loop(vk_session):
     
     while True:
         try:
-            # Синхронизация воркеров через SQLite (берем одну задачу)
+            # Синхронизация воркеров через SQLite
             with DB_LOCK:
                 conn = sqlite3.connect(DB_PATH, timeout=10)
                 c = conn.cursor()
@@ -414,7 +416,7 @@ def worker_loop(vk_session):
                 t_id, user_id, peer_id, chat_type, link = task
                 process_task(vk, t_id, user_id, peer_id, chat_type, link)
             else:
-                time.sleep(2) # Если задач нет, спим 2 секунды
+                time.sleep(2)
                 
         except Exception as e:
             logger.error(f"[ВОРКЕР] Критическая ошибка в цикле: {e}")
@@ -433,11 +435,13 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         cmd = parts[0].lower()
 
         if cmd == '/addadmin':
+            if len(parts) < 2: return send_msg(vk, peer_id, "❌ Формат: /addadmin ID")
             target_id = int(parts[1])
             db_exec("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (target_id,))
             send_msg(vk, peer_id, f"✅ Успешно. {target_id} добавлен в админы.")
         
         elif cmd == '/deladmin':
+            if len(parts) < 2: return send_msg(vk, peer_id, "❌ Формат: /deladmin ID")
             target_id = int(parts[1])
             if target_id == ADMIN_ID:
                 return send_msg(vk, peer_id, "❌ Главного админа удалить нельзя.")
@@ -452,6 +456,7 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             send_msg(vk, peer_id, msg)
 
         elif cmd == '/del':
+            if len(parts) < 2: return send_msg(vk, peer_id, "❌ Формат: /del ID")
             q_id = int(parts[1])
             db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (q_id,))
             send_msg(vk, peer_id, f"✅ Успешно. Ссылка {q_id} удалена из очереди.")
@@ -465,13 +470,16 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             send_msg(vk, peer_id, msg)
 
         elif cmd == '/addvip':
+            if len(parts) < 2: return send_msg(vk, peer_id, "❌ Формат: /addvip ССЫЛКА ДНИ")
             link = parts[1]
             days = int(parts[2]) if len(parts) > 2 else 0
             expires = int(time.time()) + (days * 86400) if days > 0 else 0
             db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
             send_msg(vk, peer_id, f"✅ Успешно. VIP добавлен.")
+            logger.info(f"Админ {user_id} добавил VIP {link} в чат {chat_type}")
 
         elif cmd == '/delvip':
+            if len(parts) < 2: return send_msg(vk, peer_id, "❌ Формат: /delvip ID")
             v_id = int(parts[1])
             db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (v_id,))
             send_msg(vk, peer_id, f"✅ Успешно. VIP {v_id} удален.")
@@ -481,8 +489,12 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             db_exec(f"DELETE FROM queue_{chat_type}")
             send_msg(vk, peer_id, "✅ Успешно. Очередь полностью очищена.")
             
+        else:
+            send_msg(vk, peer_id, f"❓ Неизвестная команда: {cmd}")
+            
     except Exception as e:
-        send_msg(vk, peer_id, f"❌ Ошибка в команде: {e}. Проверьте правильность ввода.")
+        logger.error(f"Ошибка в админ-команде: {e}")
+        send_msg(vk, peer_id, f"❌ Ошибка в команде: {e}. Проверьте формат ввода.")
 
 # =====================================================================
 # ОСНОВНОЙ ОБРАБОТЧИК
@@ -531,7 +543,6 @@ def process_message(vk, event):
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             if not link_match:
                 if cmid: delete_msg(vk, peer_id, cmid)
-                # Бот отвечает, если это не ссылка и не команда
                 send_msg(vk, peer_id, "🤖 Я не понял сообщение. Отправьте ссылку на пост/группу или напишите /start.")
                 return
             
@@ -583,8 +594,6 @@ def process_message(vk, event):
             db_exec("INSERT INTO task_queue (user_id, peer_id, chat_type, link) VALUES (?, ?, ?, ?)", (user_id, peer_id, chat_type, clean_link))
 
             if cmid: delete_msg(vk, peer_id, cmid)
-            
-            # Сообщение "Принято" теперь отправляется в process_task (в воркере)
             return
             
     except Exception as e:
