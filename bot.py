@@ -39,7 +39,7 @@ VK_TOKEN = os.environ.get('VK_TOKEN', 'ТОКЕН_БОТА')
 GROUP_ID = int(os.environ.get('VK_GROUP_ID', 243802986))
 ADMIN_ID = 1120837312 
 ADMIN_LINK = "https://vk.com/id1120837312"
-BOT_NAME = "Взаимный пиар Хаген"  # <--- Название твоего бота/проекта
+BOT_NAME = "Взаимный пиар Хаген"
 
 CLIENT_ID = os.environ.get('VK_CLIENT_ID', 'ТВОЙ_CLIENT_ID')
 CLIENT_SECRET = os.environ.get('VK_CLIENT_SECRET', 'ТВОЙ_CLIENT_SECRET')
@@ -336,7 +336,8 @@ def check_action(user_id, chat_type, target_link):
             if target_id > 0:
                 res = safe_api_call(api.friends.areFriends, user_ids=target_id, user_id=user_id)
                 if res == "ERROR_1051": return "ERROR_1051"
-                return res and res[0].get('friend_status') in [2, 3]
+                # ИЗМЕНЕНО: теперь засчитываем и отправленную заявку (1)
+                return res and res[0].get('friend_status') in [1, 2, 3]
             return False
     except Exception as e:
         logger.error(f"[CHECK] Исключение при проверке {target_link}: {e}")
@@ -414,7 +415,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     logger.info(f"[TASK {task_id}] Не выполнена VIP {item[1]}")
 
         if failed_vip:
-            # НОВЫЙ КРАСИВЫЙ ТЕКСТ ДЛЯ VIP
             error_text = f"👤 [id{user_id}|Вы], Вы взаимно не подписались на группы выше:\n\n"
             for idx, fail_link in enumerate(failed_vip, start=1):
                 clean_name = fail_link.replace("https://vk.com/", "@").replace("https://vk.ru/", "@")
@@ -448,7 +448,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     logger.info(f"[TASK {task_id}] Не выполнена очередь {item[1]}")
 
         if failed_queue:
-            # НОВЫЙ КРАСИВЫЙ ТЕКСТ ДЛЯ ОЧЕРЕДИ
             error_text = f"👤 [id{user_id}|Вы], Вы взаимно не подписались на группы выше:\n\n"
             for idx, fail_link in enumerate(failed_queue, start=1):
                 clean_name = fail_link.replace("https://vk.com/", "@").replace("https://vk.ru/", "@")
@@ -635,7 +634,6 @@ def process_message(vk, event):
             
             if not link_match:
                 if cmid: delete_msg(vk, peer_id, cmid)
-                # УБРАНЫ ЗВЕЗДОЧКИ
                 msg = "🤖 Внимание!\nВ этом чате можно отправлять только ссылки на сообщества (например, vk.com/club123).\nПожалуйста, ознакомьтесь с правилами и попробуйте снова."
                 send_msg(vk, peer_id, msg)
                 logger.info(f"[ОТКАЗ] Не ссылка от {user_id}")
@@ -648,13 +646,11 @@ def process_message(vk, event):
                 link_kind = m_type.group(1)
                 if chat_type == 'subscribe' and link_kind in ['wall', 'video', 'clip']:
                     if cmid: delete_msg(vk, peer_id, cmid)
-                    # УБРАНЫ ЗВЕЗДОЧКИ
                     msg = "⚠️ Внимание!\nВ этот чат нужно присылать только ссылки на сообщества (например, https://vk.com/club12345), а не на посты."
                     send_msg(vk, peer_id, msg)
                     return
                 if chat_type != 'subscribe' and link_kind in ['club', 'public']:
                     if cmid: delete_msg(vk, peer_id, cmid)
-                    # УБРАНЫ ЗВЕЗДОЧКИ
                     msg = "⚠️ Внимание!\nВ этот чат нужно присылать только ссылки на посты (например, https://vk.com/wall-123_456)."
                     send_msg(vk, peer_id, msg)
                     return
