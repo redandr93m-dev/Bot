@@ -702,3 +702,10 @@ def main():
             logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ ===")
             for event in longpoll.listen():
                 if event.type == VkBotEventType.MESSAGE_NEW:
+                    process_message(vk, event)
+        except Exception as e:
+            logger.error(f"❌ ОШИБКА LONGPOLL: {e}")
+            time.sleep(5)
+
+if __name__ == '__main__':
+    main()
