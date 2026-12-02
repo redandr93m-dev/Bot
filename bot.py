@@ -80,7 +80,6 @@ def init_db():
     
     with DB_LOCK:
         conn = sqlite3.connect(DB_PATH, timeout=10)
-        # Включаем WAL режим для предотвращения блокировок
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         c = conn.cursor()
@@ -115,7 +114,6 @@ def db_exec(query, params=(), fetch=False):
     with DB_LOCK:
         conn = sqlite3.connect(DB_PATH, timeout=10)
         try:
-            # Устанавливаем таймаут ожидания при блокировке
             conn.execute("PRAGMA busy_timeout = 10000") 
             c = conn.cursor()
             c.execute(query, params)
@@ -415,9 +413,16 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     logger.info(f"[TASK {task_id}] Не выполнена VIP {item[1]}")
 
         if failed_vip:
-            error_text = f"❌  Вы не выполнили условия VIP:\n\n"
-            for fail_link in failed_vip: error_text += f"— {fail_link}\n"
-            error_text += "\nПодпишитесь и пришлите ссылку заново."
+            # Новый красивый текст для VIP
+            error_text = f"👤 [id{user_id}|Вы], Вы взаимно не подписались на группы выше:\n\n"
+            for idx, fail_link in enumerate(failed_vip, start=1):
+                clean_name = fail_link.replace("https://vk.com/", "@").replace("https://vk.ru/", "@")
+                error_text += f"{idx}. {clean_name}\n"
+            
+            error_text += "\n⏳ На выполнение: - 7 мин.\nПосле выполнения опубликуйте ссылку на свою ГРУППУ.\n"
+            error_text += "\n" + "="*35 + "\n\n"
+            error_text += f"✔ По услуге VIP, или ХОЧЕШЬ в свой чат такого же БОТА, писать в личку админу:\n👉 {ADMIN_LINK}"
+            
             send_msg(vk, peer_id, error_text)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
@@ -442,9 +447,16 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     logger.info(f"[TASK {task_id}] Не выполнена очередь {item[1]}")
 
         if failed_queue:
-            error_text = f"❌  Вы не выполнили условия очереди:\n\n"
-            for fail_link in failed_queue: error_text += f"— {fail_link}\n"
-            error_text += "\nВыполните и пришлите ссылку заново."
+            # Новый красивый текст для очереди
+            error_text = f"👤 [id{user_id}|Вы], Вы взаимно не подписались на группы выше:\n\n"
+            for idx, fail_link in enumerate(failed_queue, start=1):
+                clean_name = fail_link.replace("https://vk.com/", "@").replace("https://vk.ru/", "@")
+                error_text += f"{idx}. {clean_name}\n"
+            
+            error_text += "\n⏳ На выполнение: - 7 мин.\nПосле выполнения опубликуйте ссылку на свою ГРУППУ.\n"
+            error_text += "\n" + "="*35 + "\n\n"
+            error_text += f"✔ По услуге VIP, или ХОЧЕШЬ в свой чат такого же БОТА, писать в личку админу:\n👉 {ADMIN_LINK}"
+            
             send_msg(vk, peer_id, error_text)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
@@ -711,7 +723,7 @@ def cleanup_and_vip_checker():
             time.sleep(60)
 
 # =====================================================================
-# ЗАПУСК С АГРЕССИВНЫМ WATCHDOG (Возвращен для защиты от залипаний)
+# ЗАПУСК С АГРЕССИВНЫМ WATCHDOG
 # =====================================================================
 def main():
     logger.info("--- СТАРТ ФУНКЦИИ MAIN ---")
