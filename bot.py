@@ -369,6 +369,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
     try:
+        # Админы обрабатываются мгновенно, без проверок
         if is_admin(user_id):
             add_to_queue(vk, peer_id, chat_type, user_id, user_link)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
@@ -614,4 +615,145 @@ def process_message(vk, event):
             if not link_match:
                 if cmid: delete_msg(vk, peer_id, cmid)
                 msg = "🤖 **Внимание!**\nВ этом чате можно отправлять только ссылки на сообщества (например, `vk.com/club123`).\nПожалуйста, ознакомьтесь с правилами и попробуйте снова."
-                send_msg(vk, peer_id, msg
+                send_msg(vk, peer_id, msg)
+                logger.info(f"[ОТКАЗ] Не ссылка от {user_id}")
+                return
+            
+            clean_link = link_match.group(2)
+
+            m_type = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', clean_link)
+            if m_type:
+                link_kind = m_type.group(1)
+                if chat_type == 'subscribe' and link_kind in ['wall', 'video', 'clip']:
+                    if cmid: delete_msg(vk, peer_id, cmid)
+                    msg = "⚠️ **Внимание!**\nВ этот чат нужно присылать только ссылки на **сообщества** (например, `https://vk.com/club12345`), а не на посты."
+                    send_msg(vk, peer_id, msg)
+                    return
+                if chat_type != 'subscribe' and link_kind in ['club', 'public']:
+                    if cmid: delete_msg(vk, peer_id, cmid)
+                    msg = "⚠️ **Внимание!**\nВ этот чат нужно присылать только ссылки на **посты** (например, `https://vk.com/wall-123_456`)."
+                    send_msg(vk, peer_id, msg)
+                    return
+            
+            now = time.time()
+            if user_id in last_cmd_time and now - last_cmd_time[user_id] < 5:
+                if cmid: delete_msg(vk, peer_id, cmid)
+                msg = "❌ Не так быстро! Подождите 5 секунд."
+                send_msg(vk, peer_id, msg)
+                return
+            last_cmd_time[user_id] = now
+
+            # Если АДМИН - сразу добавляем в очередь без проверок и базы задач
+            if is_admin(user_id):
+                if cmid: delete_msg(vk, peer_id, cmid)
+                add_to_queue(vk, peer_id, chat_type, user_id, clean_link)
+                return
+
+            task_count = db_exec("SELECT COUNT(*) FROM task_queue WHERE status = 'pending'", fetch=True)[0][0]
+            if task_count > 100:
+                if cmid: delete_msg(vk, peer_id, cmid)
+                msg = "⚠️ Очень много заявок. Попробуйте через 2 минуты."
+                send_msg(vk, peer_id, msg)
+                return
+
+            has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
+            if not has_token:
+                if cmid: delete_msg(vk, peer_id, cmid)
+                auth_url = get_auth_url(user_id)
+                kb = VkKeyboard(inline=True)
+                kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
+                msg = "⚠️ Вы первый раз кидаете ссылку. Нажмите кнопку ниже и пришлите ссылку еще раз."
+                send_msg(vk, peer_id, msg, keyboard=kb)
+                logger.info(f"[АВТОРИЗАЦИЯ] Запрошена у {user_id}")
+                return
+
+            db_exec("INSERT INTO task_queue (user_id, peer_id, chat_type, link) VALUES (?, ?, ?, ?)", (user_id, peer_id, chat_type, clean_link))
+            logger.info(f"[ОЧЕРЕДЬ] Задача добавлена от {user_id}: {clean_link}")
+            
+            if cmid: delete_msg(vk, peer_id, cmid)
+            return
+            
+    except Exception as e:
+        logger.critical(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", exc_info=True)
+
+# =====================================================================
+# ФОНОВЫЕ ЗАДАЧИ
+# =====================================================================
+def cleanup_and_vip_checker():
+    while True:
+        try:
+            with DB_LOCK:
+                conn = sqlite3.connect(DB_PATH, timeout=10)
+                c = conn.cursor()
+                c.execute("DELETE FROM auth_sessions")
+                conn.commit()
+                conn.close()
+
+            vk_bot = create_vk_api().get_api()
+            now_ts = int(time.time())
+            for chat_type in CHATS_CONFIG.values():
+                expired = db_exec(f"SELECT id FROM vip_{chat_type} WHERE expires_at > 0 AND expires_at < ?", (now_ts,), fetch=True)
+                if expired:
+                    for item in expired:
+                        db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (item[0],))
+                        send_msg(vk_bot, ADMIN_ID, f"⚠️ VIP-ссылка (ID {item[0]}) в чате «{CHAT_NAMES[chat_type]}» истекла и удалена.")
+            
+            time.sleep(3600)
+        except Exception as e:
+            logger.error(f"Ошибка в фоновом чекере: {e}")
+            time.sleep(60)
+
+# =====================================================================
+# ЗАПУСК С АГРЕССИВНЫМ WATCHDOG
+# =====================================================================
+def main():
+    logger.info("--- СТАРТ ФУНКЦИИ MAIN ---")
+    if VK_TOKEN == 'ТОКЕН_БОТА': 
+        logger.error("❌ Токен не указан!")
+        return
+        
+    db_exec("UPDATE task_queue SET status = 'pending' WHERE status = 'processing'")
+    
+    threading.Thread(target=cleanup_and_vip_checker, daemon=True).start()
+    
+    for i in range(3):
+        threading.Thread(target=worker_loop, args=(i,), daemon=True).start()
+    
+    threading.Thread(target=run_flask, daemon=True).start()
+
+    logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ (АГРЕССИВНЫЙ WATCHDOG) ===")
+    
+    while True:
+        vk_session = create_vk_api()
+        vk = vk_session.get_api()
+        longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
+        
+        # Запускаем получение событий в отдельном потоке
+        def listen_events():
+            try:
+                for event in longpoll.listen():
+                    if event.type == VkBotEventType.MESSAGE_NEW:
+                        process_message(vk, event)
+            except Exception as e:
+                logger.error(f"[LISTEN] Ошибка в потоке: {e}")
+        
+        listener_thread = threading.Thread(target=listen_events, daemon=True)
+        listener_thread.start()
+        
+        start_time = time.time()
+        while listener_thread.is_alive():
+            time.sleep(1)
+            # Раз в час принудительно перезапускаем LongPoll
+            if time.time() - start_time > 3600: 
+                logger.warning("⚠️ Плановая перезагрузка LongPoll (раз в час)...")
+                break
+        
+        try:
+            vk_session._session.close()
+        except: pass
+        
+        logger.warning("⚠️ Перезапуск LongPoll соединения...")
+        time.sleep(2)
+
+if __name__ == '__main__':
+    main()
