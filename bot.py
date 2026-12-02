@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 # =====================================================================
-# НАСТРОЙКА ЛОГИРОВАНИЯ
+# НАСТРОЙКА ЛОГИРОВАНИЯ (Теперь логируем ВСЁ)
 # =====================================================================
 logging.basicConfig(
     level=logging.INFO,
@@ -116,20 +116,17 @@ def db_exec(query, params=(), fetch=False):
             conn.close()
 
 # =====================================================================
-# HTTP-СЕССИЯ С ТАЙМАУТАМИ И РЕТРАЯМИ (защита от зависаний)
+# HTTP-СЕССИЯ С ТАЙМАУТАМИ И РЕТРАЯМИ
 # =====================================================================
 def create_vk_api(token=None, api_version='5.199'):
-    """Создает изолированный VkApi с жесткими таймаутами."""
     session = requests.Session()
     retries = Retry(total=3, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504])
     adapter = HTTPAdapter(max_retries=retries, pool_connections=10, pool_maxsize=10)
     session.mount('https://', adapter)
     session.mount('http://', adapter)
     
-    # Инициализация vk_api с нашей сессией
     vk = vk_api.VkApi(token=token or VK_TOKEN, api_version=api_version, session=session)
     
-    # Безопасная установка таймаута (некоторые версии vk_api прячут сессию в _session)
     if hasattr(vk, 'session'):
         vk.session.request_timeout = 10
     elif hasattr(vk, '_session'):
@@ -138,21 +135,21 @@ def create_vk_api(token=None, api_version='5.199'):
     return vk
 
 def send_msg(vk, peer_id, text, keyboard=None, retries=3):
-    """Отправка сообщения с ретраями при ошибках флуда (6, 9)."""
     rid = random.randint(1, 2147483647)
     for attempt in range(retries):
         try:
             kwargs = {'peer_id': peer_id, 'message': text, 'random_id': rid}
             if keyboard: kwargs['keyboard'] = keyboard.get_keyboard()
+            logger.info(f"[ОТПРАВКА] В {peer_id}: {text[:50]}...")
             return vk.messages.send(**kwargs)
         except Exception as e:
             err_str = str(e)
+            logger.error(f"[ОШИБКА ОТПРАВКИ] {err_str}")
             if "6" in err_str or "9" in err_str or "Too many" in err_str:
                 wait = (attempt + 1) * 2
                 logger.warning(f"Flood control на {peer_id}, ждем {wait} сек...")
                 time.sleep(wait)
                 continue
-            logger.error(f"ОШИБКА ОТПРАВКИ: {e}")
             return None
     return None
 
@@ -160,8 +157,9 @@ def delete_msg(vk, peer_id, cmid):
     if not cmid: return
     try:
         vk.messages.delete(peer_id=peer_id, cmids=cmid, delete_for_all=1)
+        logger.info(f"[УДАЛЕНИЕ] Сообщение {cmid} удалено в {peer_id}")
     except Exception as e:
-        logger.warning(f"Не удалось удалить сообщение: {e}")
+        logger.warning(f"[ОШИБКА УДАЛЕНИЯ] Не удалось удалить {cmid} в {peer_id}: {e}")
 
 # =====================================================================
 # VK ID АВТОРИЗАЦИЯ
@@ -195,11 +193,14 @@ def callback():
     user_id = request.args.get('state') or request.form.get('state')
     device_id = request.args.get('device_id') or request.form.get('device_id')
     
+    logger.info(f"[CALLBACK] Получен запрос: user_id={user_id}, code={code[:10] if code else None}...")
+    
     if not code or not user_id:
         return "Ошибка: нет кода или ID пользователя", 400
         
     session = db_exec("SELECT code_verifier, device_id FROM auth_sessions WHERE user_id = ?", (user_id,), fetch=True)
     if not session:
+        logger.error(f"[CALLBACK] Сессия не найдена для {user_id}")
         return "Ошибка: сессия авторизации не найдена", 400
     
     code_verifier = session[0][0]
@@ -224,17 +225,21 @@ def callback():
             token = res_data['access_token']
             db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
             db_exec("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+            logger.info(f"[CALLBACK] Токен успешно сохранен для {user_id}")
             
-            vk_bot = create_vk_api()
+            vk_bot = create_vk_api().get_api() 
             send_msg(vk_bot, user_id, f"✅ Авторизация успешна!\n\n⚠️ Обязательно добавьте админа в друзья: {ADMIN_LINK}\n\nПришлите ссылку еще раз.")
             return "✅ Авторизация прошла успешно! Вернитесь в ВК."
         else:
+            logger.error(f"[CALLBACK] Ошибка VK ID: {res_data}")
             return f"Ошибка VK ID: {res_data.get('error_description', 'Неизвестно')}", 400
     except Exception as e:
+        logger.error(f"[CALLBACK] Ошибка сервера: {e}")
         return f"Ошибка сервера: {e}", 500
 
 def run_flask():
     port = int(os.environ.get("PORT", 80))
+    logger.info(f"[FLASK] Запуск на порту {port}")
     app.run(host='0.0.0.0', port=port, threaded=True)
 
 # =====================================================================
@@ -253,9 +258,8 @@ def safe_api_call(api_method, **kwargs):
         try:
             return api_method(**kwargs)
         except Exception as e:
+            logger.error(f"[API ERROR] {e}")
             if "1051" in str(e): return "ERROR_1051"
-            if "timed out" in str(e).lower() or "Connection" in str(e): 
-                return None
             return None
         finally:
             LAST_API_CALL_TIME = time.time()
@@ -340,7 +344,8 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
                 if last_user_link:
                     new_links_count = db_exec(f"SELECT COUNT(*) FROM {table_q} WHERE id > ?", (last_user_link[0][0],), fetch=True)[0][0]
                     if new_links_count < 5:
-                        send_msg(vk, peer_id, f"❌ Вы сможете добавить новую ссылку только после того, как выйдут 5 чужих (осталось: {5 - new_links_count}).")
+                        msg = f"[id{user_id}|Вы] ❌ Вы сможете добавить новую ссылку только после того, как выйдут 5 чужих (осталось: {5 - new_links_count})."
+                        send_msg(vk, peer_id, msg)
                         return False
 
         count = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
@@ -351,7 +356,9 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         db_exec(f"INSERT INTO {table_q} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
         queue_pos = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
     
-    send_msg(vk, peer_id, f"✅ Ваша ссылка добавлена в очередь!\n{link}\n\nВаша позиция: {queue_pos}")
+    msg = f"[id{user_id}|Вы] ✅ Ваша ссылка добавлена в очередь!\n{link}\n\nВаша позиция: {queue_pos}"
+    send_msg(vk, peer_id, msg)
+    logger.info(f"[QUEUE] Ссылка от {user_id} добавлена в {chat_type}. Позиция: {queue_pos}")
     return True
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
@@ -361,19 +368,19 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        send_msg(vk, peer_id, "⏳ Принято! Проверяю ваши подписки, ожидайте (это займет около 5-10 секунд)...")
+        send_msg(vk, peer_id, f"[id{user_id}|Вы] ⏳ Принято! Проверяю ваши подписки, ожидайте (это займет около 5-10 секунд)...")
         
         api = get_api(user_id)
         if not api: 
             auth_url = get_auth_url(user_id)
             kb = VkKeyboard(inline=True)
             kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
-            text = "🔄 **Требуется обновление**\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы **авторизоваться заново**, и отправьте ссылку повторно."
+            text = f"[id{user_id}|Вы] 🔄 **Требуется обновление**\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы **авторизоваться заново**, и отправьте ссылку повторно."
             send_msg(vk, peer_id, text, keyboard=kb)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # Проверка VIP (Все подряд)
+        # Проверка VIP
         vip_items = db_exec(f"SELECT id, link FROM vip_{chat_type}", fetch=True)
         failed_vip = []
         if vip_items:
@@ -383,21 +390,21 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
-                    text = "🔄 **Требуется обновление**\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы **авторизоваться заново**, и отправьте ссылку повторно."
+                    text = f"[id{user_id}|Вы] 🔄 **Требуется обновление**\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы **авторизоваться заново**, и отправьте ссылку повторно."
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
                 elif result == False: failed_vip.append(item[1])
 
         if failed_vip:
-            error_text = f"❌ [id{user_id}|Вы] не выполнили условия VIP:\n\n"
+            error_text = f"[id{user_id}|Вы] ❌ не выполнили условия VIP:\n\n"
             for fail_link in failed_vip: error_text += f"— {fail_link}\n"
             error_text += "\nПодпишитесь и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
 
-        # Проверка Очереди (Все 15 ссылок)
+        # Проверка Очереди
         queue_items = db_exec(f"SELECT id, link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id ASC LIMIT 15", (user_id,), fetch=True)
         failed_queue = []
         if queue_items:
@@ -407,14 +414,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
-                    text = "🔄 **Требуется обновление**\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы **авторизоваться заново**, и отправьте ссылку повторно."
+                    text = f"[id{user_id}|Вы] 🔄 **Требуется обновление**\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы **авторизоваться заново**, и отправьте ссылку повторно."
                     send_msg(vk, peer_id, text, keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
                 elif result == False: failed_queue.append(item[1])
 
         if failed_queue:
-            error_text = f"❌ [id{user_id}|Вы] не выполнили условия очереди:\n\n"
+            error_text = f"[id{user_id}|Вы] ❌ не выполнили условия очереди:\n\n"
             for fail_link in failed_queue: error_text += f"— {fail_link}\n"
             error_text += "\nВыполните и пришлите ссылку заново."
             send_msg(vk, peer_id, error_text)
@@ -426,12 +433,11 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
 
     except Exception as e:
         logger.error(f"[ВОРКЕР] Ошибка задачи {task_id}: {e}")
-        send_msg(vk, peer_id, "⚠️ Произошла ошибка при проверке. Попробуйте позже.")
+        send_msg(vk, peer_id, f"[id{user_id}|Вы] ⚠️ Произошла ошибка при проверке. Попробуйте позже.")
         db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
 
 def worker_loop(worker_id):
     logger.info(f"--- ВОРКЕР {worker_id} ЗАПУЩЕН ---")
-    # Каждый воркер имеет свой изолированный VK API
     vk = create_vk_api()
     
     while True:
@@ -449,6 +455,7 @@ def worker_loop(worker_id):
             
             if task:
                 t_id, user_id, peer_id, chat_type, link = task
+                logger.info(f"[ВОРКЕР {worker_id}] Взял задачу {t_id} от {user_id}")
                 process_task(vk, t_id, user_id, peer_id, chat_type, link)
             else:
                 time.sleep(2)
@@ -539,12 +546,10 @@ last_cmd_time = {}
 last_msg_cleanup_time = time.time()
 
 def cleanup_memory_dicts():
-    """Очистка словарей от старых записей для предотвращения утечки памяти"""
     global last_msg_ids, last_cmd_time, last_msg_cleanup_time
     now = time.time()
-    if now - last_msg_cleanup_time > 3600:  # раз в час
+    if now - last_msg_cleanup_time > 3600:
         last_msg_ids.clear()
-        # Оставляем только записи за последний час в антиспаме
         last_cmd_time = {k: v for k, v in last_cmd_time.items() if now - v < 3600}
         last_msg_cleanup_time = now
 
@@ -557,14 +562,15 @@ def process_message(vk, event):
         msg_id = msg['id']
         cmid = msg.get('conversation_message_id')
         
-        # Защита от дублей
+        # Логируем каждое входящее сообщение
+        logger.info(f"[ВХОДЯЩЕЕ] От {user_id} в {peer_id}: '{text}'")
+
         if peer_id in last_msg_ids and last_msg_ids[peer_id] == msg_id:
+            logger.info(f"[ДУБЛЬ] Пропущено сообщение {msg_id}")
             return
         last_msg_ids[peer_id] = msg_id
 
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
-
-        # Периодическая очистка памяти
         cleanup_memory_dicts()
 
         if not text: 
@@ -572,7 +578,7 @@ def process_message(vk, event):
             return
 
         if text.lower() in ['/start', 'привет', 'начать']:
-            send_msg(vk, peer_id, "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку, и я проверю, выполнил ли ты условия.")
+            send_msg(vk, peer_id, f"[id{user_id}|Вы] 👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку, и я проверю, выполнил ли ты условия.")
             return
 
         if 'наши чаты' in text.lower():
@@ -584,66 +590,66 @@ def process_message(vk, event):
             send_msg(vk, peer_id, "👇 Выберите нужный чат:", keyboard=kb)
             return
 
-        # Обработка админских команд
         if is_admin(user_id) and text.startswith('/'):
+            logger.info(f"[АДМИН] Команда от {user_id}: {text}")
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        # Обработка чатов (только если это не админская команда)
         if chat_type != 'private':
-            # Ищем ссылку в тексте
             link_match = re.search(r'(https?://)?(vk\.(com|ru)/\S+)', text)
             
-            # 1. Если это вообще не ссылка (просто текст)
             if not link_match:
                 if cmid: delete_msg(vk, peer_id, cmid)
-                send_msg(vk, peer_id, "🤖 **Внимание!**\nВ этом чате можно отправлять только ссылки на сообщества (например, `vk.com/club123`).\nПожалуйста, ознакомьтесь с правилами и попробуйте снова.")
+                msg = f"[id{user_id}|Вы] 🤖 **Внимание!**\nВ этом чате можно отправлять только ссылки на сообщества (например, `vk.com/club123`).\nПожалуйста, ознакомьтесь с правилами и попробуйте снова."
+                send_msg(vk, peer_id, msg)
+                logger.info(f"[ОТКАЗ] Не ссылка от {user_id}")
                 return
             
             clean_link = link_match.group(2)
 
-            # 2. Проверка типа ссылки (пост или группа)
             m_type = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', clean_link)
             if m_type:
                 link_kind = m_type.group(1)
                 if chat_type == 'subscribe' and link_kind in ['wall', 'video', 'clip']:
                     if cmid: delete_msg(vk, peer_id, cmid)
-                    send_msg(vk, peer_id, "⚠️ **Внимание!**\nВ этот чат нужно присылать только ссылки на **сообщества** (например, `https://vk.com/club12345`), а не на посты.")
+                    msg = f"[id{user_id}|Вы] ⚠️ **Внимание!**\nВ этот чат нужно присылать только ссылки на **сообщества** (например, `https://vk.com/club12345`), а не на посты."
+                    send_msg(vk, peer_id, msg)
                     return
                 if chat_type != 'subscribe' and link_kind in ['club', 'public']:
                     if cmid: delete_msg(vk, peer_id, cmid)
-                    send_msg(vk, peer_id, "⚠️ **Внимание!**\nВ этот чат нужно присылать только ссылки на **посты** (например, `https://vk.com/wall-123_456`).")
+                    msg = f"[id{user_id}|Вы] ⚠️ **Внимание!**\nВ этот чат нужно присылать только ссылки на **посты** (например, `https://vk.com/wall-123_456`)."
+                    send_msg(vk, peer_id, msg)
                     return
             
-            # 3. Антиспам (кулдаун 5 сек)
             now = time.time()
             if user_id in last_cmd_time and now - last_cmd_time[user_id] < 5:
                 if cmid: delete_msg(vk, peer_id, cmid)
-                send_msg(vk, peer_id, "❌ Не так быстро! Подождите 5 секунд.")
+                msg = f"[id{user_id}|Вы] ❌ Не так быстро! Подождите 5 секунд."
+                send_msg(vk, peer_id, msg)
                 return
             last_cmd_time[user_id] = now
 
-            # 4. Проверка лимита задач (если 100, тормозим)
             task_count = db_exec("SELECT COUNT(*) FROM task_queue WHERE status = 'pending'", fetch=True)[0][0]
             if task_count > 100:
                 if cmid: delete_msg(vk, peer_id, cmid)
-                send_msg(vk, peer_id, "⚠️ Очень много заявок. Попробуйте через 2 минуты.")
+                msg = f"[id{user_id}|Вы] ⚠️ Очень много заявок. Попробуйте через 2 минуты."
+                send_msg(vk, peer_id, msg)
                 return
 
-            # 5. Проверка авторизации
             has_token = db_exec("SELECT 1 FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
             if not has_token:
                 if cmid: delete_msg(vk, peer_id, cmid)
                 auth_url = get_auth_url(user_id)
                 kb = VkKeyboard(inline=True)
                 kb.add_openlink_button('🔐 Авторизоваться', link=auth_url)
-                send_msg(vk, peer_id, "⚠️ Вы первый раз кидаете ссылку. Нажмите кнопку ниже и пришлите ссылку еще раз.", keyboard=kb)
+                msg = f"[id{user_id}|Вы] ⚠️ Вы первый раз кидаете ссылку. Нажмите кнопку ниже и пришлите ссылку еще раз."
+                send_msg(vk, peer_id, msg, keyboard=kb)
+                logger.info(f"[АВТОРИЗАЦИЯ] Запрошена у {user_id}")
                 return
 
-            # 6. Если всё ок - ставим в очередь (решение ссылки перенесено в воркер)
             db_exec("INSERT INTO task_queue (user_id, peer_id, chat_type, link) VALUES (?, ?, ?, ?)", (user_id, peer_id, chat_type, clean_link))
+            logger.info(f"[ОЧЕРЕДЬ] Задача добавлена от {user_id}: {clean_link}")
             
-            # Удаляем сообщение пользователя, чтобы не засорять
             if cmid: delete_msg(vk, peer_id, cmid)
             return
             
@@ -654,7 +660,6 @@ def process_message(vk, event):
 # ФОНОВЫЕ ЗАДАЧИ
 # =====================================================================
 def cleanup_and_vip_checker():
-    # Первая проверка сразу при старте, затем раз в час
     while True:
         try:
             with DB_LOCK:
@@ -664,7 +669,7 @@ def cleanup_and_vip_checker():
                 conn.commit()
                 conn.close()
 
-            vk_bot = create_vk_api()
+            vk_bot = create_vk_api().get_api()
             now_ts = int(time.time())
             for chat_type in CHATS_CONFIG.values():
                 expired = db_exec(f"SELECT id FROM vip_{chat_type} WHERE expires_at > 0 AND expires_at < ?", (now_ts,), fetch=True)
@@ -687,26 +692,20 @@ def main():
         logger.error("❌ Токен не указан!")
         return
         
-    # Очистка старых зависших задач при старте
     db_exec("UPDATE task_queue SET status = 'pending' WHERE status = 'processing'")
     
-    # Фоновые потоки
     threading.Thread(target=cleanup_and_vip_checker, daemon=True).start()
     
-    # 3 Воркера (у каждого теперь своя сессия VK)
     for i in range(3):
         threading.Thread(target=worker_loop, args=(i,), daemon=True).start()
     
     threading.Thread(target=run_flask, daemon=True).start()
 
-    # Главный поток LongPoll с watchdog
     logger.info("=== БОТ ЗАПУЩЕН И СЛУШАЕТ ЧАТЫ ===")
     while True:
         try:
-            # Создаем новую сессию для LongPoll
             vk_session = create_vk_api()
             vk = vk_session.get_api()
-            # Передаем wait=25, чтобы LongPoll не висел бесконечно
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID, wait=25)
             
             for event in longpoll.listen():
