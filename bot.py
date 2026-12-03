@@ -206,7 +206,7 @@ def get_auth_url(user_id):
     db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier, device_id, state, created_at) VALUES (?, ?, ?, ?, ?)", (user_id, verifier, '', state, int(time.time())))
     return "https://id.vk.ru/authorize?" + urlencode({
         "response_type": "code", "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI,
-        "scope": "wall,friends,groups,offline", "state": state,
+        "scope": "wall,friends,groups,likes,offline", "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256"})
 
 app = Flask(__name__)
