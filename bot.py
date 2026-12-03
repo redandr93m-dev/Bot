@@ -69,6 +69,16 @@ CHAT_LINKS = {
     'friend': ['https://vk.me/join/AZQ1d_l1ZCr87F1TsepJuxEl'] 
 }
 
+# Картинки для приветствия (ID постов)
+WELCOME_PHOTOS = {
+    'like': '-243802986_5',
+    'repost': '-243802986_4',
+    'subscribe': '-243802986_3',
+    'friend': '-243802986_6',
+    'comment': '-243802986_2'
+}
+photo_cache = {}
+
 # =====================================================================
 # КЛАВИАТУРА
 # =====================================================================
@@ -96,27 +106,17 @@ def init_db():
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS user_tokens 
-                     (user_id INTEGER PRIMARY KEY, access_token TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS auth_sessions 
-                     (user_id INTEGER PRIMARY KEY, code_verifier TEXT, device_id TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS admins 
-                     (user_id INTEGER PRIMARY KEY)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS user_tokens (user_id INTEGER PRIMARY KEY, access_token TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS auth_sessions (user_id INTEGER PRIMARY KEY, code_verifier TEXT, device_id TEXT, state TEXT, created_at INTEGER DEFAULT 0)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)''')
         c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (ADMIN_ID,))
         
-        c.execute('''CREATE TABLE IF NOT EXISTS task_queue 
-                     (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, chat_type TEXT, link TEXT, status TEXT DEFAULT 'pending')''')
+        c.execute('''CREATE TABLE IF NOT EXISTS task_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, chat_type TEXT, link TEXT, status TEXT DEFAULT 'pending')''')
         
         for chat_type in CHATS_CONFIG.values():
             c.execute(f'CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)')
             c.execute(f'CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)')
-            c.execute(f'CREATE TABLE IF NOT EXISTS pending_verify_{chat_type} (user_id INTEGER PRIMARY KEY, link TEXT, start_time INTEGER)')
             
-        columns = {row[1] for row in c.execute("PRAGMA table_info(auth_sessions)")}
-        if "state" not in columns:
-            c.execute("ALTER TABLE auth_sessions ADD COLUMN state TEXT")
-        if "created_at" not in columns:
-            c.execute("ALTER TABLE auth_sessions ADD COLUMN created_at INTEGER DEFAULT 0")
         conn.commit()
         conn.close()
     logger.info("=== БАЗА ДАННЫХ ГОТОВА (WAL) ===")
@@ -149,16 +149,15 @@ def create_vk_api(token=None, api_version='5.199'):
     session.mount('https://', adapter)
     session.mount('http://', adapter)
     vk = vk_api.VkApi(token=token or VK_TOKEN, api_version=api_version, session=session)
-    if hasattr(vk, 'session'): vk.session.request_timeout = 10
-    elif hasattr(vk, '_session'): vk._session.request_timeout = 10
     return vk
 
-def send_msg(vk, peer_id, text, keyboard=None, retries=3):
+def send_msg(vk, peer_id, text, keyboard=None, attachment=None, retries=3):
     rid = random.randint(1, 2147483647)
     for attempt in range(retries):
         try:
             kwargs = {'peer_id': peer_id, 'message': text, 'random_id': rid}
             if keyboard: kwargs['keyboard'] = keyboard.get_keyboard()
+            if attachment: kwargs['attachment'] = attachment
             return vk.messages.send(**kwargs)
         except Exception as e:
             err_str = str(e)
@@ -184,7 +183,31 @@ def schedule_delete(vk, peer_id, cmid, delay_seconds=420):
     threading.Thread(target=delete_later, daemon=True).start()
 
 # =====================================================================
-# VK ID АВТОРИЗАЦИЯ (ИСПРАВЛЕН SCOPE)
+# ПОЛУЧЕНИЕ КАРТИНОК ДЛЯ ПРИВЕТСТВИЯ
+# =====================================================================
+def get_welcome_photo(vk_bot, chat_type):
+    post_id = WELCOME_PHOTOS.get(chat_type)
+    if not post_id: return None
+    if post_id in photo_cache: return photo_cache[post_id]
+    
+    try:
+        res = vk_bot.wall.getById(posts=post_id)
+        if res and isinstance(res, list) and len(res) > 0:
+            post = res[0]
+            if 'attachments' in post:
+                for att in post['attachments']:
+                    if att['type'] == 'photo':
+                        photo = att['photo']
+                        attach_str = f"photo{photo['owner_id']}_{photo['id']}"
+                        if 'access_key' in photo: attach_str += f"_{photo['access_key']}"
+                        photo_cache[post_id] = attach_str
+                        return attach_str
+    except Exception as e:
+        logger.error(f"Ошибка загрузки фото для {chat_type}: {e}")
+    return None
+
+# =====================================================================
+# VK ID АВТОРИЗАЦИЯ
 # =====================================================================
 def generate_pkce():
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('utf-8').rstrip('=')
@@ -196,7 +219,6 @@ def get_auth_url(user_id):
     state = secrets.token_urlsafe(32)
     db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier, device_id, state, created_at) VALUES (?, ?, ?, ?, ?)", (user_id, verifier, '', state, int(time.time())))
     
-    # ВАЖНО: Добавлено право likes в scope
     return "https://id.vk.ru/authorize?" + urlencode({
         "response_type": "code", 
         "client_id": CLIENT_ID, 
@@ -220,15 +242,14 @@ def callback():
     state = request.args.get('state') or request.form.get('state')
     device_id = request.args.get('device_id') or request.form.get('device_id')
     
-    if not code or not state or not device_id:
+    if not code or not state:
         return "Ошибка: неполный ответ авторизации", 400
         
-    with DB_LOCK:
-        session = db_exec("SELECT user_id, code_verifier FROM auth_sessions WHERE state = ? AND created_at >= ?", (state, int(time.time()) - 900), fetch=True)
-        if not session:
-            return "Ошибка: сессия истекла или не найдена", 400
-        user_id, code_verifier = session[0]
-        db_exec("DELETE FROM auth_sessions WHERE state = ?", (state,))
+    session = db_exec("SELECT user_id, code_verifier FROM auth_sessions WHERE state = ? AND created_at >= ?", (state, int(time.time()) - 900), fetch=True)
+    if not session:
+        return "Ошибка: сессия истекла или не найдена", 400
+    user_id, code_verifier = session[0]
+    db_exec("DELETE FROM auth_sessions WHERE state = ?", (state,))
 
     token_url = "https://id.vk.ru/oauth2/auth"
     payload = {
@@ -238,7 +259,7 @@ def callback():
         'client_secret': CLIENT_SECRET,
         'redirect_uri': REDIRECT_URI,
         'code_verifier': code_verifier,
-        'device_id': device_id,
+        'device_id': device_id or '',
         'state': state
     }
     
@@ -248,11 +269,15 @@ def callback():
         
         if 'access_token' in res_data:
             if str(res_data.get('user_id')) != str(user_id):
-                return 'Ошибка: аккаунт VK не совпадает с инициатором авторизации', 403
+                return 'Ошибка: аккаунт VK не совпадает', 403
             token = res_data['access_token']
             db_exec("INSERT OR REPLACE INTO user_tokens (user_id, access_token) VALUES (?, ?)", (user_id, token))
-            logger.info(f"[CALLBACK] Токен успешно сохранен для {user_id}")
-            return "✅ Авторизация прошла успешно! Вернитесь в ВК и пришлите ссылку еще раз."
+            logger.info(f"[CALLBACK] Токен сохранен для {user_id}")
+            
+            vk_bot = create_vk_api().get_api()
+            send_msg(vk_bot, user_id, "✅ Авторизация успешна!\n\nПришлите вашу ссылку еще раз.")
+            
+            return "✅ Авторизация прошла успешно! Вернитесь в ВК."
         else:
             return f"Ошибка VK ID: {res_data.get('error_description', 'Неизвестно')}", 400
     except Exception as e:
@@ -261,11 +286,10 @@ def callback():
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
-    logger.info(f"[FLASK] Запуск на порту {port}")
     app.run(host='0.0.0.0', port=port, threaded=True)
 
 # =====================================================================
-# БЕЗОПАСНЫЕ ЗАПРОСЫ И ПРОВЕРКИ
+# ПРОВЕРКА «МЕРТВЫХ» ССЫЛОК И БЕЗОПАСНЫЕ ЗАПРОСЫ
 # =====================================================================
 API_LOCK = threading.Lock()
 LAST_API_CALL_TIME = 0
@@ -280,11 +304,29 @@ def safe_api_call(api_method, **kwargs):
         try:
             return api_method(**kwargs)
         except Exception as e:
-            logger.error(f"[API ERROR] {e}")
             if "1051" in str(e): return "ERROR_1051"
             return None
         finally:
             LAST_API_CALL_TIME = time.time()
+
+def is_link_alive(link):
+    vk_bot = create_vk_api().get_api()
+    m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', link)
+    if not m: return False
+    o_type, owner, item = m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else 0
+    
+    try:
+        if o_type == 'wall':
+            res = safe_api_call(vk_bot.wall.getById, posts=f"{owner}_{item}")
+            return res and isinstance(res, list) and len(res) > 0
+        elif o_type in ['club', 'public']:
+            res = safe_api_call(vk_bot.groups.getById, group_id=abs(owner))
+            return res and len(res) > 0
+        elif o_type == 'id':
+            res = safe_api_call(vk_bot.users.get, user_ids=abs(owner))
+            return res and len(res) > 0
+        return True # Клипы/видео проверять сложнее, пропускаем
+    except: return False
 
 def get_api(user_id):
     token_row = db_exec("SELECT access_token FROM user_tokens WHERE user_id = ?", (user_id,), fetch=True)
@@ -293,21 +335,21 @@ def get_api(user_id):
         return create_vk_api(token=token_row[0][0]).get_api()
     except: return None
 
+# =====================================================================
+# ПРОВЕРКА УСЛОВИЙ (ЛАЙКИ, РЕПОСТЫ И Т.Д.)
+# =====================================================================
 def check_action(user_id, chat_type, target_link):
     api = get_api(user_id)
     if not api: return "NO_TOKEN"
 
-    # Ищем ID объекта в ссылке
     m = re.search(r'(wall|video|clip|club|public|id)(-?\d+)_?(\d*)', target_link)
     if not m: return False
     o_type, owner, item = m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else 0
 
     try:
         if chat_type == 'like' and o_type == 'wall':
-            # ДАЕМ ВК 3 СЕКУНДЫ НА ОБНОВЛЕНИЕ КЭША ЛАЙКОВ
             time.sleep(3) 
             res = safe_api_call(api.likes.isLiked, type='post', owner_id=owner, item_id=item, user_id=user_id)
-            logger.info(f"[DEBUG LIKES] Проверка {target_link}: {res}")
             if res == "ERROR_1051": return "ERROR_1051"
             return res and res.get('liked', 0) == 1
 
@@ -321,14 +363,21 @@ def check_action(user_id, chat_type, target_link):
                             if copy['owner_id'] == owner and copy['id'] == item: return True
             return False
 
-        elif chat_type == 'comment' and o_type == 'wall':
-            res = safe_api_call(api.wall.getComments, owner_id=owner, post_id=item, count=100)
+        elif chat_type == 'comment':
+            if o_type == 'wall':
+                res = safe_api_call(api.wall.getComments, owner_id=owner, post_id=item, count=100)
+            elif o_type in ['video', 'clip']:
+                res = safe_api_call(api.video.getComments, owner_id=owner, video_id=item, count=100)
+            else:
+                return False
+
             if res == "ERROR_1051": return "ERROR_1051"
             if res:
                 for comment in res.get('items', []):
-                    if comment['from_id'] == user_id:
-                        text = re.sub(r'\[.*?\]', '', comment['text'])
-                        if len(re.sub(r'[^\w\s]', '', text).split()) >= 3: return True
+                    if comment.get('from_id') == user_id:
+                        text = re.sub(r'\[.*?\]', '', comment.get('text', ''))
+                        # ТРЕБУЕТСЯ 4 СЛОВА ДЛЯ КОММЕНТАРИЕВ
+                        if len(re.sub(r'[^\w\s]', '', text).split()) >= 4: return True
             return False
 
         elif chat_type == 'subscribe':
@@ -347,7 +396,6 @@ def check_action(user_id, chat_type, target_link):
                 return res and res[0].get('friend_status') in [1, 2, 3]
             return False
     except Exception as e:
-        logger.error(f"[CHECK] Исключение: {e}")
         return False
     return False
 
@@ -364,9 +412,9 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
                 last_user_link = db_exec(f"SELECT id FROM {table_q} WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,), fetch=True)
                 if last_user_link:
                     new_links_count = db_exec(f"SELECT COUNT(*) FROM {table_q} WHERE id > ?", (last_user_link[0][0],), fetch=True)[0][0]
-                    if new_links_count < 15: # Теперь требуем 15 чужих
+                    if new_links_count < 15: # Очередь 15/5
                         msg = f"❌ Вы сможете добавить новую ссылку только после того, как выйдут 15 чужих (осталось: {15 - new_links_count})."
-                        send_msg(vk, peer_id, msg)
+                        send_msg(vk, peer_id, msg, keyboard=get_main_keyboard())
                         return False
 
         count = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
@@ -377,7 +425,6 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         db_exec(f"INSERT INTO {table_q} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
         queue_pos = db_exec(f"SELECT COUNT(*) FROM {table_q}", fetch=True)[0][0]
     
-    # Делаем ссылку кликабельной
     display_link = link if link.startswith('http') else f"https://{link}"
     msg = f"✅ Ваша ссылка добавлена в очередь!\n{display_link}\n\nВаша позиция: {queue_pos}"
     
@@ -400,7 +447,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             auth_url = get_auth_url(user_id)
             kb = VkKeyboard(inline=True)
             kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
-            text = "🔄 Требуется обновление\n\nДля вашей безопасности сессия доступа истекла.\nНажмите кнопку ниже, чтобы авторизоваться заново, и отправьте ссылку повторно."
+            text = "🔄 Требуется обновление\n\nСессия доступа истекла.\nНажмите кнопку ниже и отправьте ссылку повторно."
             send_msg(vk, peer_id, text, keyboard=kb)
             db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
             return
@@ -412,16 +459,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             for item in vip_items:
                 result = check_action(user_id, chat_type, item[1])
                 
-                if result is None:
+                if result is None or result == "NO_TOKEN":
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
                     send_msg(vk, peer_id, "🔄 Требуется обновление\n\nНажмите кнопку ниже и отправьте ссылку повторно.", keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
-                elif result == "ERROR_1051":
-                    failed_vip.append(item[1])
-                elif result == False: 
+                elif result in ["ERROR_1051", False]:
                     failed_vip.append(item[1])
 
         if failed_vip:
@@ -430,7 +475,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                 clean_name = fail_link if fail_link.startswith('http') else f"https://{fail_link}"
                 error_text += f"{idx}. {clean_name}\n"
             
-            error_text += "\n⏳ На выполнение: - 7 мин.\n\n" + "="*35 + "\n\n"
+            error_text += "\n⏳ На выполнение: 7 мин.\n\n" + "="*35 + "\n\n"
             error_text += f"✔ По услуге VIP, или ХОЧЕШЬ в свой чат такого же БОТА ({BOT_NAME}), писать в личку админу:\n👉 {ADMIN_LINK}"
             
             res = send_msg(vk, peer_id, error_text)
@@ -446,16 +491,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
             for item in queue_items:
                 result = check_action(user_id, chat_type, item[1])
                 
-                if result is None:
+                if result is None or result == "NO_TOKEN":
                     auth_url = get_auth_url(user_id)
                     kb = VkKeyboard(inline=True)
                     kb.add_openlink_button('🔄 Авторизоваться заново', link=auth_url)
                     send_msg(vk, peer_id, "🔄 Требуется обновление\n\nНажмите кнопку ниже и отправьте ссылку повторно.", keyboard=kb)
                     db_exec("DELETE FROM task_queue WHERE id = ?", (task_id,))
                     return
-                elif result == "ERROR_1051":
-                    failed_queue.append(item[1])
-                elif result == False: 
+                elif result in ["ERROR_1051", False]:
                     failed_queue.append(item[1])
 
         if failed_queue:
@@ -464,7 +507,12 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, user_link):
                 clean_name = fail_link if fail_link.startswith('http') else f"https://{fail_link}"
                 error_text += f"{idx}. {clean_name}\n"
             
-            error_text += "\n⏳ На выполнение: - 7 мин.\n\n" + "="*35 + "\n\n"
+            error_text += "\n⏳ На выполнение: 7 мин.\n\n" + "="*35 + "\n\n"
+            
+            # Если это чат комментариев, напоминаем про 4 слова
+            if chat_type == 'comment':
+                error_text += "💡 Напоминаем: ваш комментарий должен содержать минимум 4 слова (смайлы не считаются).\n\n"
+                
             error_text += f"✔ По услуге VIP, или ХОЧЕШЬ в свой чат такого же БОТА ({BOT_NAME}), писать в личку админу:\n👉 {ADMIN_LINK}"
             
             res = send_msg(vk, peer_id, error_text)
@@ -598,15 +646,6 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
 # =====================================================================
 last_msg_ids = {}
 last_cmd_time = {}
-last_msg_cleanup_time = time.time()
-
-def cleanup_memory_dicts():
-    global last_msg_ids, last_cmd_time, last_msg_cleanup_time
-    now = time.time()
-    if now - last_msg_cleanup_time > 3600:
-        last_msg_ids.clear()
-        last_cmd_time = {k: v for k, v in last_cmd_time.items() if now - v < 3600}
-        last_msg_cleanup_time = now
 
 def process_message(vk, event):
     try:
@@ -621,15 +660,22 @@ def process_message(vk, event):
         if msg_id: last_msg_ids[(peer_id, msg_id)] = True
 
         chat_type = CHATS_CONFIG.get(peer_id, 'private')
-        cleanup_memory_dicts()
 
         if not text: 
             if chat_type != 'private' and cmid: delete_msg(vk, peer_id, cmid)
             return
 
         if text.lower() in ['/start', 'привет', 'начать']:
+            # Приветствие с учетом типа чата и картинки
             kb = get_main_keyboard()
-            send_msg(vk, peer_id, "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку, и я проверю, выполнил ли ты условия.", keyboard=kb)
+            photo = get_welcome_photo(vk, chat_type)
+            
+            if chat_type == 'comment':
+                welcome_text = "👋 Привет! Я бот для взаимного пиара.\n\n💡 Напоминаем: ваш комментарий должен содержать минимум 4 слова (смайлы не считаются).\n\nОтправь мне ссылку на пост, и я проверю условия."
+            else:
+                welcome_text = "👋 Привет! Я бот для взаимного пиара.\n\nОтправь мне ссылку, и я проверю, выполнил ли ты условия."
+                
+            send_msg(vk, peer_id, welcome_text, keyboard=kb, attachment=photo)
             return
 
         if 'наши чаты' in text.lower():
@@ -666,6 +712,13 @@ def process_message(vk, event):
                     send_msg(vk, peer_id, "⚠️ В этот чат нужно присылать только ссылки на посты.")
                     return
             
+            # --- ЗАЩИТА ОТ МЕРТВЫХ ССЫЛОК ---
+            if not is_link_alive(clean_link):
+                if cmid: delete_msg(vk, peer_id, cmid)
+                send_msg(vk, peer_id, "❌ Эта ссылка не работает (удалена, скрыта или недоступна). Пожалуйста, пришлите рабочую ссылку.")
+                return
+            # ---------------------------------
+
             now = time.time()
             if user_id in last_cmd_time and now - last_cmd_time[user_id] < 5:
                 if cmid: delete_msg(vk, peer_id, cmid)
