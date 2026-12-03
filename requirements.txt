@@ -1,3 +1,5 @@
 vk_api
 requests
 flask
+cryptography
+urllib3
