@@ -49,7 +49,7 @@ ADMIN_LINK = f"https://vk.com/id{ADMIN_ID}"
 BOT_NAME = "Взаимный пиар Хаген"
 
 REDIRECT_URI = os.environ.get("VK_REDIRECT_URI", "https://vkbot-xagen-redandr93.msk1.amvera.tech/callback").strip()
-PORT = int(os.environ.get("PORT", "8080"))
+PORT = int(os.environ.get("PORT", "80"))
 DB_PATH = os.environ.get("DB_PATH", "/data/bot.db" if os.path.isdir("/data") else "bot.db")
 ENCRYPTION_KEY = os.environ.get("TOKEN_ENCRYPTION_KEY", "").strip()
 
@@ -90,14 +90,6 @@ CHAT_LINKS = {
     "friend": ["https://vk.me/join/AZQ1d_l1ZCr87F1TsepJuxEl"],
 }
 
-WELCOME_POSTS = {
-    "like": "-243802986_5",
-    "repost": "-243802986_4",
-    "subscribe": "-243802986_3",
-    "friend": "-243802986_6",
-    "comment": "-243802986_2",
-}
-
 DB_LOCK = threading.RLock()
 API_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
@@ -111,7 +103,6 @@ http_local = threading.local()
 if not ENCRYPTION_KEY:
     ENCRYPTION_KEY = Fernet.generate_key().decode('ascii')
     logger.warning("ВНИМАНИЕ: TOKEN_ENCRYPTION_KEY не задан. Сгенерирован временный ключ. При перезапуске токены сломаются!")
-    # Для продакшена лучше задать ключ в переменных Amvera!
 
 try:
     cipher = Fernet(ENCRYPTION_KEY.encode("ascii"))
@@ -176,7 +167,6 @@ def init_db():
                 conn.execute(f"CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)")
                 ensure_column(conn, f"vip_{chat_type}", "expires_at", "INTEGER DEFAULT 0")
             
-            # Шифрование старых токенов
             rows = conn.execute("SELECT user_id, access_token FROM user_tokens").fetchall()
             for user_id, value in rows:
                 if value and not value.startswith("fernet:"):
@@ -255,7 +245,7 @@ def api_call(method, **kwargs):
             raise VerificationUnavailable() from None
 
 # =====================================================================
-# КЛАВИАТУРА И ПРАВИЛА
+# КЛАВИАТУРА, ТЕКСТЫ И ПРАВИЛА
 # =====================================================================
 def get_main_keyboard():
     kb = VkKeyboard(inline=False)
@@ -265,6 +255,27 @@ def get_main_keyboard():
     kb.add_line()
     kb.add_button("Правила чата", color=VkKeyboardColor.SECONDARY, payload={"command": "rules"})
     return kb
+
+def get_welcome_text(chat_type):
+    texts = {
+        "like": "👋 Привет! Это чат для взаимных лайков.\nОтправьте ссылку на пост, который нужно лайкнуть. Перед этим обязательно проверьте чужие ссылки в очереди!\nКнопка с правилами ниже 👇",
+        "repost": "👋 Привет! Это чат для взаимных репостов.\nОтправьте ссылку на пост, который нужно репостнуть к себе на стену. Соблюдайте правила очереди и VIP-условия.\nКнопка с правилами ниже 👇",
+        "comment": "👋 Привет! Это чат для взаимных комментариев.\nОтправьте ссылку на пост или видео. Помните: комментарий должен содержать минимум 4 слова!\nКнопка с правилами ниже 👇",
+        "subscribe": "👋 Привет! Это чат для взаимных подписок.\nОтправьте ссылку на сообщество или профиль, на который нужно подписаться. Не забудьте выполнить VIP-условия!\nКнопка с правилами ниже 👇",
+        "friend": "👋 Привет! Это чат для взаимных заявок в друзья.\nОтправьте ссылку на ваш профиль ВК. Выполняйте условия очереди, чтобы вашу заявку тоже одобрили!\nКнопка с правилами ниже 👇",
+        "private": "👋 Привет! Я бот для взаимного пиара.\nЧтобы я начал работу, перейдите в один из наших чатов (нажмите кнопку «Наши чаты»). Там вы сможете оставить свою ссылку и выполнить чужие задания.\n\n🛡 Зачем нужна авторизация? Чтобы я мог честно проверить, выполнили ли вы чужие задания. Без этого бот не сможет добавлять ваши ссылки в очередь."
+    }
+    return texts.get(chat_type, texts["private"])
+
+def get_welcome_photo(vk, chat_type):
+    PHOTO_IDS = {
+        "like": "photo-243802986_456239029",
+        "repost": "photo-243802986_456239027",
+        "subscribe": "photo-243802986_456239025",
+        "comment": "photo-243802986_456239023",
+        "friend": "photo-243802986_456239031",
+    }
+    return PHOTO_IDS.get(chat_type)
 
 def rules_text():
     return (
@@ -318,7 +329,8 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
         try:
             result = vk.messages.send(**kwargs)
             break
-        except Exception:
+        except Exception as e:
+            logger.error(f"Ошибка отправки сообщения: {e}")
             if attempt < 2: time.sleep(2)
             else: return None
 
@@ -344,25 +356,8 @@ def clear_user_messages(vk, peer_id, user_id):
         schedule_delete(vk, peer_id, cmid, 0)
 
 # =====================================================================
-# VK ID
+# АВТОРИЗАЦИЯ
 # =====================================================================
-def get_welcome_photo(vk, chat_type):
-    post_id = WELCOME_POSTS.get(chat_type)
-    if not post_id: return None
-    if post_id in photo_cache: return photo_cache[post_id]
-    try:
-        response = api_call(vk.wall.getById, posts=post_id)
-        for post in (response if isinstance(response, list) else response.get("items", [])):
-            for attachment in post.get("attachments", []):
-                if attachment.get("type") == "photo":
-                    photo = attachment["photo"]
-                    value = f"photo{photo['owner_id']}_{photo['id']}"
-                    if photo.get("access_key"): value += f"_{photo['access_key']}"
-                    photo_cache[post_id] = value
-                    return value
-    except Exception: pass
-    return None
-
 def get_auth_url(user_id):
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
@@ -467,23 +462,6 @@ def link_allowed(chat_type, link):
 
 def link_type_description(chat_type):
     return {"like": "ссылку на запись", "repost": "ссылку на запись", "comment": "ссылку на запись или видео", "subscribe": "ссылку на сообщество", "friend": "ссылку на профиль"}.get(chat_type, "ссылку")
-
-def is_link_alive(vk, link):
-    parsed = parse_link(link)
-    if not parsed: return False
-    kind, owner, item = parsed
-    try:
-        if kind == "wall":
-            posts = api_call(vk.wall.getById, posts=f"{owner}_{item}")
-            return bool(posts and not posts[0].get("is_deleted"))
-        if kind in {"club", "public"}:
-            groups = api_call(vk.groups.getById, group_ids=str(abs(owner)))
-            return bool(groups and not groups[0].get("deactivated"))
-        if kind == "id":
-            users = api_call(vk.users.get, user_ids=str(owner))
-            return bool(users and not users[0].get("deactivated"))
-        return False
-    except Exception: return None
 
 # =====================================================================
 # ПРОВЕРКА ДЕЙСТВИЙ
@@ -602,6 +580,8 @@ def take_task():
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, link):
     if chat_type not in CHAT_TYPES: return
+    
+    # Для админа - моментальное добавление
     if is_admin(user_id):
         add_to_queue(vk, peer_id, chat_type, user_id, link)
         return
@@ -627,7 +607,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             failed_vip.append(target)
 
     if failed_vip:
-        parts = [f"❌ [id{user_id}|Вы] не выполнили условия VIP:"] # Исправлен f-string
+        parts = [f"❌ [id{user_id}|Вы] не выполнили условия VIP:"]
         for i, target in enumerate(failed_vip, start=1): parts.append(f"{i}. {target}")
         parts.append("\nПодпишитесь и пришлите ссылку заново.")
         parts.append(f"\nVIP и вопросы: {ADMIN_LINK}")
@@ -640,6 +620,11 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
     for row in queue_rows:
         target = row[0]
         result = check_action(api, user_id, chat_type, target)
+        
+        # --- ЛОГИ ДЛЯ ПРОВЕРКИ ---
+        logger.info(f"[CHECK] Проверка ссылки: {target} | Результат: {result}")
+        # -------------------------
+        
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
             return
@@ -647,7 +632,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             failed_queue.append(target)
 
     if failed_queue:
-        parts = [f"❌ [id{user_id}|Вы] не выполнили условия очереди:"] # Исправлен f-string
+        parts = [f"❌ [id{user_id}|Вы] не выполнили условия очереди:"]
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
         parts.append("\nПодпишитесь и пришлите ссылку заново.")
         parts.append(f"\nVIP и вопросы: {ADMIN_LINK}")
@@ -668,7 +653,7 @@ def worker_loop(worker_id):
             vk = create_vk_api().get_api()
             process_task(vk, task_id, user_id, peer_id, chat_type, link)
         except Exception:
-            logger.exception("Ошибка воркера %s", worker_id)
+            logger.exception(f"Ошибка воркера {worker_id}")
             if not task: time.sleep(5)
         finally:
             if task:
@@ -772,7 +757,7 @@ def process_message(vk, event):
 
         if lower in {"/start", "начать", "привет"}:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, "Привет! Отправьте ссылку в нужный чат.", keyboard=get_main_keyboard(), attachment=get_welcome_photo(vk, chat_type), track_user_id=user_id)
+            send_msg(vk, peer_id, get_welcome_text(chat_type), keyboard=get_main_keyboard(), attachment=get_welcome_photo(vk, chat_type), track_user_id=user_id)
             return
 
         if command == "our_chats" or "наши чаты" in lower:
@@ -820,12 +805,11 @@ def process_message(vk, event):
             send_msg(vk, peer_id, f"Нужна {link_type_description(chat_type)}.", track_user_id=user_id, delete_after=MESSAGE_TTL)
             return
 
-        # --- НОВАЯ ЛОГИКА ДЛЯ АДМИНА ---
+        # Мгновенное добавление для админа
         if is_admin(user_id):
             add_to_queue(vk, peer_id, chat_type, user_id, link)
             if cmid: schedule_delete(vk, peer_id, cmid, 0)
             return
-        # --------------------------------
 
         if not load_user_token(user_id):
             ask_authorization(vk, peer_id, user_id)
