@@ -606,7 +606,51 @@ def check_action(api, user_id, chat_type, target_link):
     return CheckResult.UNKNOWN
 
 # =====================================================================
-# ОЧЕРЕДЬ
+# КЛАВИАТУРЫ И ТЕКСТЫ
+# =====================================================================
+def get_main_keyboard():
+    kb = VkKeyboard(one_time=False)
+    kb.add_button("Наши чаты", color=VkKeyboardColor.PRIMARY)
+    kb.add_button("Правила чата", color=VkKeyboardColor.SECONDARY)
+    return kb
+
+def get_welcome_text(chat_type):
+    name = CHAT_NAMES.get(chat_type, "чате")
+    return f"Добро пожаловать в {name}!\n\nОтправьте ссылку на ваш пост или профиль, чтобы добавить её в очередь."
+
+def get_how_it_works_text():
+    return "Как это работает:\n1. Отправьте ссылку.\n2. Бот проверит ваши лайки/репосты.\n3. Ссылка встанет в очередь."
+
+def rules_text():
+    return f"Правила чата:\n1. Соблюдайте очередь.\n2. Отрабатывайте VIP-посты.\n\nАдмин: {ADMIN_LINK}"
+
+def get_payload_command(message):
+    payload = message.get("payload")
+    if not payload: return None
+    try:
+        data = json.loads(payload)
+        return data.get("cmd")
+    except Exception:
+        return None
+
+def get_welcome_photo(vk, chat_type):
+    return None
+
+def handle_admin_command(vk, peer_id, user_id, text, chat_type):
+    parts = text.split()
+    cmd = parts[0].lower()
+    if cmd == "/addvip" and len(parts) >= 2:
+        link = parts[1]
+        days = int(parts[2]) if len(parts) > 2 else 0
+        expires = int(time.time()) + (days * 86400) if days > 0 else 0
+        db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
+        send_msg(vk, peer_id, f"✅ VIP добавлен: {link} (на {days} дн.)")
+    elif cmd == "/clearvip":
+        db_exec(f"DELETE FROM vip_{chat_type}")
+        send_msg(vk, peer_id, "🧹 Все VIP удалены.")
+
+# =====================================================================
+# ОЧЕРЕДЬ И ВОРКЕРЫ
 # =====================================================================
 def add_to_queue(vk, peer_id, chat_type, user_id, link):
     if chat_type not in CHAT_TYPES: return False
@@ -662,15 +706,19 @@ def take_task():
     return task
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, link):
-    if chat_type not in CHAT_TYPES: return
+    if chat_type not in CHAT_TYPES: 
+        db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
+        return
 
     if is_admin(user_id):
         add_to_queue(vk, peer_id, chat_type, user_id, link)
+        db_exec("UPDATE task_queue SET status = 'done' WHERE id = ?", (task_id,))
         return
 
     token = load_user_token(user_id)
     if not token:
         ask_authorization(vk, peer_id, user_id)
+        db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
         return
 
     api = create_vk_api(token).get_api()
@@ -679,7 +727,8 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         try:
             user_info = api_call(api.users.get, user_ids=str(user_id), fields="is_closed")
             if user_info and user_info[0].get("is_closed"):
-                send_msg(vk, peer_id, "❌ У вас закрытый профиль. Бот не сможет проверить ваши действия. Пожалуйста, откройте настройки профиля и разрешите доступ к стене.", track_user_id=user_id, delete_after=MESSAGE_TTL)
+                send_msg(vk, peer_id, "❌ У вас закрытый профиль. Бот не сможет проверить ваши действия.", track_user_id=user_id, delete_after=MESSAGE_TTL)
+                db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
                 return
         except Exception:
             pass
@@ -691,6 +740,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         result = check_action(api, user_id, chat_type, target)
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
+            db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
             return
         if result in (CheckResult.NOT_DONE, CheckResult.UNKNOWN):
             failed_vip.append(target)
@@ -700,6 +750,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         for i, target in enumerate(failed_vip, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
+        db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
         return
 
     queue_rows = db_exec(f"SELECT link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id DESC LIMIT ?", (user_id, CHECK_LINKS_COUNT), fetch=True)
@@ -709,6 +760,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         result = check_action(api, user_id, chat_type, target)
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
+            db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
             return
         if result in (CheckResult.NOT_DONE, CheckResult.UNKNOWN):
             failed_queue.append(target)
@@ -717,8 +769,30 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         parts = ["❌ Вы не выполнили условия очереди. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
-        send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id) 
-        
+        send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
+        db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
+        return
+
+    # Если всё ок, добавляем в очередь
+    add_to_queue(vk, peer_id, chat_type, user_id, link)
+    db_exec("UPDATE task_queue SET status = 'done' WHERE id = ?", (task_id,))
+
+def worker_loop(worker_id):
+    logger.info(f"Воркер {worker_id} запущен")
+    while not STOP_EVENT.is_set():
+        task = take_task()
+        if not task:
+            STOP_EVENT.wait(1)
+            continue
+        task_id, user_id, peer_id, chat_type, link = task
+        try:
+            vk_session = create_vk_api()
+            vk = vk_session.get_api()
+            process_task(vk, task_id, user_id, peer_id, chat_type, link)
+        except Exception:
+            logger.exception(f"Ошибка в воркере {worker_id} при обработке задачи {task_id}")
+            db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
+
 def process_message(vk, event):
     try:
         message = event.obj.message
