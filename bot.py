@@ -564,12 +564,16 @@ def check_action(api, user_id, chat_type, target_link):
     kind, owner, item = parsed
     try:
         if chat_type == "like":
-            try:
-                response = api_call(api.likes.isLiked, type="post", owner_id=owner, item_id=item, user_id=user_id)
-                return CheckResult.DONE if response.get("liked") == 1 else CheckResult.NOT_DONE
-            except ApiError as e:
-                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
-                raise
+            if kind == "wall":
+                try:
+                    response = api_call(api.likes.isLiked, type="post", owner_id=owner, item_id=item, user_id=user_id)
+                    return CheckResult.DONE if response.get("liked") == 1 else CheckResult.NOT_DONE
+                except ApiError as e:
+                    if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
+                    raise
+            else:
+                # ВК не позволяет проверить лайк на клипы через API, поэтому пропускаем
+                return CheckResult.DONE
         if chat_type == "repost":
             for page in range(MAX_REPOST_PAGES):
                 try:
@@ -641,6 +645,8 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     cmd = parts[0].lower()
     if cmd == "/addvip" and len(parts) >= 2:
         link = parts[1]
+        if "clip" in link:
+            send_msg(vk, peer_id, "⚠️ Внимание! ВК не позволяет проверять лайки на клипы. Рекомендую использовать ссылки на посты (wall).")
         days = int(parts[2]) if len(parts) > 2 else 0
         expires = int(time.time()) + (days * 86400) if days > 0 else 0
         db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
@@ -698,7 +704,6 @@ def enqueue_task(user_id, peer_id, chat_type, link):
 
 def take_task():
     with database(write=True) as conn:
-        # Убрали BEGIN IMMEDIATE, так как database(write=True) уже делает это
         task = conn.execute("SELECT id, user_id, peer_id, chat_type, link FROM task_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1").fetchone()
         if task:
             conn.execute("UPDATE task_queue SET status = 'processing', started_at = ? WHERE id = ?", (int(time.time()), task[0]))
@@ -732,6 +737,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
                 return
         except Exception:
             pass
+
+    # ДАЕМ 20 СЕКУНД НА ОБНОВЛЕНИЕ КЭША ВК (ЛАЙКИ И ПОДПИСКИ)
+    time.sleep(20)
 
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
     failed_vip = []
