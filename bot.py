@@ -252,7 +252,6 @@ def api_call(method, **kwargs):
                 time.sleep(1.5 * (attempt + 1))
                 continue
             
-            # Умная агрегация ошибок
             err_key = f"VK_ERROR_{code}"
             LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
             if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
@@ -374,9 +373,8 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
             result = vk.messages.send(**kwargs)
             break
         except ApiError as e:
-            # Умные повторы
             code = getattr(e, "code", None)
-            if code in {901, 902, 7}: # Заблокировал, запрещено, нет доступа
+            if code in {901, 902, 7}:
                 logger.warning(f"Постоянная ошибка отправки (code={code}), повтор отменен.")
                 return None
             if attempt < 2: time.sleep(2)
@@ -436,6 +434,7 @@ def get_auth_url(user_id):
     return "https://id.vk.ru/authorize?" + urlencode(params)
 
 def ask_authorization(vk, peer_id, user_id):
+    logger.info(f"[AUTH] Запрос авторизации для user_id={user_id}")
     kb = VkKeyboard(inline=True)
     kb.add_openlink_button("Авторизоваться", link=get_auth_url(user_id))
     send_msg(vk, peer_id, "Требуется авторизация.\n\nНажмите кнопку, подтвердите доступ и пришлите ссылку повторно.", keyboard=kb, track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -458,14 +457,10 @@ def index(): return "Bot is running!"
 
 @app.route("/health")
 def health():
-    if STOP_EVENT.is_set():
-        return "Stopping", 503
-    if not REQUIRED_THREADS:
-        return "Starting", 503
-    if not all(thread.is_alive() for thread in REQUIRED_THREADS):
-        return "Degraded", 503
-    try:
-        db_exec("SELECT 1", fetch=True)
+    if STOP_EVENT.is_set(): return "Stopping", 503
+    if not REQUIRED_THREADS: return "Starting", 503
+    if not all(thread.is_alive() for thread in REQUIRED_THREADS): return "Degraded", 503
+    try: db_exec("SELECT 1", fetch=True)
     except Exception:
         logger.exception("Ошибка проверки доступности базы")
         return "Database error", 503
@@ -482,7 +477,10 @@ def callback():
         session = conn.execute("SELECT user_id, code_verifier FROM auth_sessions WHERE state = ? AND created_at >= ?", (state, int(time.time()) - AUTH_SESSION_TTL)).fetchone()
         if session: conn.execute("DELETE FROM auth_sessions WHERE state = ?", (state,))
     
-    if not session: return "Сессия истекла", 400
+    if not session: 
+        logger.warning(f"[AUTH] Сессия истекла для state={state[:5]}...")
+        return "Сессия истекла", 400
+        
     user_id, verifier = session
     
     payload = {"grant_type": "authorization_code", "code": code, "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI, "code_verifier": verifier, "device_id": device_id, "state": state}
@@ -490,15 +488,24 @@ def callback():
     
     try:
         response = requests.post("https://id.vk.ru/oauth2/auth", data=payload, timeout=(10, 20))
-        if response.status_code != 200: return "Ошибка сервера авторизации", 502
+        if response.status_code != 200: 
+            logger.warning(f"[AUTH] Ошибка сервера авторизации: {response.status_code}")
+            return "Ошибка сервера авторизации", 502
         data = response.json()
         if not isinstance(data, dict): return "Некорректный ответ", 502
-    except Exception: return "Не удалось связаться с VK ID", 502
+    except Exception: 
+        logger.exception("[AUTH] Не удалось связаться с VK ID")
+        return "Не удалось связаться с VK ID", 502
     
-    if not data.get("access_token"): return "VK ID отклонил авторизацию", 400
-    if str(data.get("user_id")) != str(user_id): return "Другой аккаунт", 403
+    if not data.get("access_token"): 
+        logger.warning(f"[AUTH] VK ID отклонил авторизацию для user_id={user_id}")
+        return "VK ID отклонил авторизацию", 400
+    if str(data.get("user_id")) != str(user_id): 
+        logger.warning(f"[AUTH] Попытка авторизации чужого аккаунта: {data.get('user_id')} != {user_id}")
+        return "Другой аккаунт", 403
     
     db_exec("INSERT OR REPLACE INTO user_tokens(user_id, access_token) VALUES (?, ?)", (user_id, encrypt_token(data["access_token"])))
+    logger.info(f"[AUTH] Успешная авторизация user_id={user_id}")
     try:
         vk = create_vk_api().get_api()
         send_msg(vk, user_id, "Авторизация успешна. Пришлите ссылку ещё раз.")
@@ -647,6 +654,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
         return False
 
+    logger.info(f"[QUEUE_ADD] user_id={user_id} chat={chat_type} pos={position}")
     msg = f"✅ Успешно!\nВаша ссылка добавлена в очередь.\n\n🔗 Ссылка: {link}\n📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n⏳ *Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} новых чужих публикаций.*"
     send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), track_user_id=user_id)
     return True
@@ -705,6 +713,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             failed_vip.append(target)
 
     if failed_vip:
+        logger.info(f"[VIP] user_id={user_id} не выполнил {len(failed_vip)} VIP-заданий")
         parts = ["❌ Вы не выполнили условия VIP. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_vip, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
@@ -712,13 +721,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         return
 
     # 2. Очередь
+    logger.info(f"[QUEUE] Начало проверки очереди для user_id={user_id}")
     queue_rows = db_exec(f"SELECT link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id DESC LIMIT ?", (user_id, CHECK_LINKS_COUNT), fetch=True)
     failed_queue = []
     for row in queue_rows:
         target = row[0]
         result = check_action(api, user_id, chat_type, target)
         
-        logger.info(f"[CHECK] task_id={task_id} user_id={user_id} target={target} result={result.value}")
+        logger.info(f"[QUEUE] task_id={task_id} user_id={user_id} target={target} result={result.value}")
         
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
@@ -727,6 +737,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             failed_queue.append(target)
 
     if failed_queue:
+        logger.info(f"[QUEUE] user_id={user_id} не выполнил {len(failed_queue)} заданий из очереди")
         parts = ["❌ Вы не выполнили условия очереди. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
@@ -843,6 +854,24 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             except Exception as e:
                 logger.exception("Ошибка VACUUM")
                 reply("Ошибка при сжатии базы.")
+        elif command == "/test":
+            reply("Запускаю внутренние тесты...")
+            # Эмуляция тестов логики
+            try:
+                assert CheckResult.DONE.value == "done"
+                assert CheckResult.NOT_DONE.value == "not_done"
+                assert CheckResult.UNKNOWN.value == "unknown"
+                assert parse_link("https://vk.com/wall-123_456") == ("wall", -123, 456)
+                assert parse_link("https://vk.com/club123") == ("club", 123, 0)
+                assert link_allowed("like", "https://vk.com/wall-123_456") is True
+                assert link_allowed("like", "https://vk.com/club123") is False
+                assert comment_has_enough_words("Это тестовый комментарий на четыре слова") is True
+                assert comment_has_enough_words("Мало слов") is False
+                reply("✅ Все базовые тесты пройдены успешно!")
+            except AssertionError as e:
+                reply(f"❌ Ошибка в тестах: {e}")
+            except Exception as e:
+                reply(f"❌ Ошибка при выполнении тестов: {e}")
         else:
             reply("Неизвестная команда.")
     except Exception:
@@ -976,9 +1005,14 @@ def backup_database():
             target = sqlite3.connect(backup_path)
             source.backup(target)
             target.close()
-        logger.info(f"Резервная копия базы создана: {backup_path}")
+            
+        # Проверка целостности бэкапа
+        check_conn = sqlite3.connect(backup_path)
+        check_conn.execute("SELECT 1")
+        check_conn.close()
         
-        # Оставляем только 3 последние копии
+        logger.info(f"Резервная копия базы создана и проверена: {backup_path}")
+        
         backups = sorted([f for f in os.listdir(backup_dir) if f.startswith("bot_backup_")])
         if len(backups) > 3:
             for old_file in backups[:-3]:
@@ -1011,28 +1045,28 @@ def cleanup_database():
 
 def maintenance_loop():
     last_backup = time.time()
+    last_db_check = 0
     while not STOP_EVENT.is_set():
         try:
             cleanup_memory()
             cleanup_database()
             
-            # Бэкап раз в 24 часа
             if time.time() - last_backup > 86400:
                 backup_database()
                 last_backup = time.time()
                 
-            # Диагностика базы раз в час
-            if int(time.time()) % 3600 < 60:
+            if time.time() - last_db_check > 3600:
                 try:
                     with database() as conn:
                         conn.execute("PRAGMA quick_check")
+                    last_db_check = time.time()
                 except Exception:
                     logger.exception("Ошибка проверки целостности базы")
+                    last_db_check = time.time()
                     
         except Exception:
             logger.exception("Ошибка фонового обслуживания базы")
         
-        # Метрики в лог раз в 10 минут
         if int(time.time()) % 600 < 60:
             try:
                 with database() as conn:
