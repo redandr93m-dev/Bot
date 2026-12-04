@@ -313,6 +313,7 @@ def get_welcome_photo(vk, chat_type):
         "comment": "photo-243802986_456239023",
         "friend": "photo-243802986_456239031",
     }
+    # [FIX] Fallback на None, чтобы send_msg не упал
     return PHOTO_IDS.get(chat_type)
 
 def rules_text():
@@ -363,12 +364,15 @@ def deletion_loop():
             logger.exception("Ошибка при удалении сообщения")
 
 def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=None, delete_after=None):
-    kwargs = {"peer_id": peer_id, "message": text, "random_id": random.randint(1, 2147483647)}
-    if keyboard: kwargs["keyboard"] = keyboard.get_keyboard()
-    if attachment: kwargs["attachment"] = attachment
+    # [PATCH 5] dont_parse_links=1 и random_id в цикле
+    kwargs_base = {"peer_id": peer_id, "message": text, "dont_parse_links": 1}
+    if keyboard: kwargs_base["keyboard"] = keyboard.get_keyboard()
+    if attachment: kwargs_base["attachment"] = attachment
     
     result = None
     for attempt in range(3):
+        kwargs = dict(kwargs_base)
+        kwargs["random_id"] = random.randint(1, 2147483647)
         try:
             result = vk.messages.send(**kwargs)
             break
@@ -390,7 +394,13 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
     if isinstance(result, int):
         if track_user_id or delete_after:
             try:
-                response = vk.messages.getById(message_ids=str(result))
+                # [FIX] Обернули в API_LOCK для соблюдения интервалов
+                with API_LOCK:
+                    delay = API_MIN_INTERVAL - (time.monotonic() - LAST_API_CALL)
+                    if delay > 0: time.sleep(delay)
+                    response = vk.messages.getById(message_ids=str(result))
+                    LAST_API_CALL = time.monotonic()
+                    
                 items = response.get("items", [])
                 if items:
                     cmid = items[0].get("conversation_message_id")
@@ -460,7 +470,14 @@ def health():
     if STOP_EVENT.is_set(): return "Stopping", 503
     if not REQUIRED_THREADS: return "Starting", 503
     if not all(thread.is_alive() for thread in REQUIRED_THREADS): return "Degraded", 503
-    try: db_exec("SELECT 1", fetch=True)
+    try: 
+        db_exec("SELECT 1", fetch=True)
+        # [FIX] Проверка на зависшие задачи
+        with database() as conn:
+            processing = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'processing'").fetchone()[0]
+            if processing > WORKER_COUNT * 2:
+                logger.error(f"Health: Слишком много задач в processing ({processing}), возможен сбой.")
+                return "Processing overload", 503
     except Exception:
         logger.exception("Ошибка проверки доступности базы")
         return "Database error", 503
@@ -555,7 +572,9 @@ def parse_link(link):
 def link_allowed(chat_type, link):
     parsed = parse_link(link)
     if not parsed: return False
-    kind, _, _ = parsed
+    kind, owner, item = parsed
+    # [FIX] Запрещаем id <= 0
+    if kind == "id" and owner <= 0: return False
     allowed = {"like": {"wall"}, "repost": {"wall"}, "comment": {"wall", "video", "clip"}, "subscribe": {"club", "public"}, "friend": {"id"}}
     return kind in allowed.get(chat_type, set())
 
@@ -576,10 +595,12 @@ def comments_contain_action(api, kind, owner, item, user_id):
         params = {"owner_id": owner, "count": 100, "offset": page * 100, "sort": "desc"}
         if kind == "wall":
             params["post_id"] = item
-            response = api_call(api.wall.getComments, **params)
+            try: response = api_call(api.wall.getComments, **params)
+            except VerificationUnavailable: return CheckResult.UNKNOWN
         else:
             params["video_id"] = item
-            response = api_call(api.video.getComments, **params)
+            try: response = api_call(api.video.getComments, **params)
+            except VerificationUnavailable: return CheckResult.UNKNOWN
         items = response.get("items", [])
         for comment in items:
             if comment.get("from_id") == user_id and comment_has_enough_words(comment.get("text", "")): return CheckResult.DONE
@@ -599,11 +620,18 @@ def check_action(api, user_id, chat_type, target_link):
     kind, owner, item = parsed
     try:
         if chat_type == "like":
-            response = api_call(api.likes.isLiked, type="post", owner_id=owner, item_id=item, user_id=user_id)
-            return CheckResult.DONE if response.get("liked") == 1 else CheckResult.NOT_DONE
+            try:
+                response = api_call(api.likes.isLiked, type="post", owner_id=owner, item_id=item, user_id=user_id)
+                return CheckResult.DONE if response.get("liked") == 1 else CheckResult.NOT_DONE
+            except ApiError as e:
+                # [FIX] Ошибка 15 (доступ запрещен) -> UNKNOWN
+                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
+                raise
         if chat_type == "repost":
             for page in range(MAX_REPOST_PAGES):
-                response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
+                try:
+                    response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
+                except VerificationUnavailable: return CheckResult.UNKNOWN
                 items = response.get("items", [])
                 for post in items:
                     for original in post.get("copy_history", []):
@@ -615,13 +643,23 @@ def check_action(api, user_id, chat_type, target_link):
             return CheckResult.UNKNOWN
         if chat_type == "comment": return comments_contain_action(api, kind, owner, item, user_id)
         if chat_type == "subscribe":
-            response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
-            return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
+            try:
+                response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
+                return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
+            except ApiError as e:
+                # [FIX] Ошибка 15 (закрытое сообщество) -> UNKNOWN
+                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
+                raise
         if chat_type == "friend":
-            if owner == user_id: return CheckResult.DONE
-            response = api_call(api.friends.areFriends, user_ids=str(owner))
-            if not response: return CheckResult.UNKNOWN
-            return CheckResult.DONE if response[0].get("friend_status") in {1, 2, 3} else CheckResult.NOT_DONE
+            # [FIX] Свой профиль -> UNKNOWN
+            if owner == user_id: return CheckResult.UNKNOWN
+            try:
+                response = api_call(api.friends.areFriends, user_ids=str(owner))
+                if not response: return CheckResult.UNKNOWN
+                return CheckResult.DONE if response[0].get("friend_status") in {1, 2, 3} else CheckResult.NOT_DONE
+            except ApiError as e:
+                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
+                raise
     except AuthenticationRequired: return CheckResult.AUTH_REQUIRED
     except VerificationUnavailable: return CheckResult.UNKNOWN
     return CheckResult.UNKNOWN
@@ -636,6 +674,9 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
     position = None
 
     with database(write=True) as conn:
+        # [PATCH 6] BEGIN IMMEDIATE
+        conn.execute("BEGIN IMMEDIATE")
+        
         if not admin:
             last_event = conn.execute("SELECT id FROM queue_events WHERE chat_type = ? AND user_id = ? ORDER BY id DESC LIMIT 1", (chat_type, user_id)).fetchone()
             if last_event:
@@ -648,7 +689,10 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
             conn.execute(f"INSERT INTO queue_{chat_type} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
             conn.execute("INSERT INTO queue_events (chat_type, user_id, created_at) VALUES (?, ?, ?)", (chat_type, user_id, int(time.time())))
             conn.execute(f"DELETE FROM queue_{chat_type} WHERE id NOT IN (SELECT id FROM queue_{chat_type} ORDER BY id DESC LIMIT ?)", (QUEUE_LIMIT,))
-            position = conn.execute(f"SELECT COUNT(*) FROM queue_{chat_type}").fetchone()[0]
+            # [PATCH 6] Считаем позицию только по чужим ссылкам
+            position = conn.execute(f"SELECT COUNT(*) FROM queue_{chat_type} WHERE user_id != ?", (user_id,)).fetchone()[0]
+        
+        conn.commit()
 
     if error:
         send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -671,10 +715,13 @@ def enqueue_task(user_id, peer_id, chat_type, link):
     return None
 
 def take_task():
+    # [PATCH 4] BEGIN IMMEDIATE до SELECT (атомарно)
     with database(write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         task = conn.execute("SELECT id, user_id, peer_id, chat_type, link FROM task_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1").fetchone()
         if task:
             conn.execute("UPDATE task_queue SET status = 'processing', started_at = ? WHERE id = ?", (int(time.time()), task[0]))
+        conn.commit()
     return task
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, link):
@@ -709,11 +756,12 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
             return
-        if result == CheckResult.NOT_DONE:
+        # [PATCH 7] UNKNOWN не пропускает молча
+        if result in (CheckResult.NOT_DONE, CheckResult.UNKNOWN):
             failed_vip.append(target)
 
     if failed_vip:
-        logger.info(f"[VIP] user_id={user_id} не выполнил {len(failed_vip)} VIP-заданий")
+        logger.info(f"[VIP] user_id={user_id} не выполнил {len(failed_vip)} VIP-заданий (включая UNKNOWN)")
         parts = ["❌ Вы не выполнили условия VIP. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_vip, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
@@ -733,11 +781,12 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
             return
-        if result == CheckResult.NOT_DONE:
+        # [PATCH 7] UNKNOWN не пропускает молча
+        if result in (CheckResult.NOT_DONE, CheckResult.UNKNOWN):
             failed_queue.append(target)
 
     if failed_queue:
-        logger.info(f"[QUEUE] user_id={user_id} не выполнил {len(failed_queue)} заданий из очереди")
+        logger.info(f"[QUEUE] user_id={user_id} не выполнил {len(failed_queue)} заданий из очереди (включая UNKNOWN)")
         parts = ["❌ Вы не выполнили условия очереди. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
@@ -750,7 +799,14 @@ def worker_loop(worker_id):
     while not STOP_EVENT.is_set():
         task = None
         try:
-            task = take_task()
+            # [PATCH 3] Ловим database is locked
+            try:
+                task = take_task()
+            except Exception:
+                logger.warning(f"Воркер {worker_id}: база заблокирована, жду 2 с")
+                STOP_EVENT.wait(2)
+                continue
+                
             if not task:
                 STOP_EVENT.wait(2)
                 continue
@@ -769,9 +825,11 @@ def worker_loop(worker_id):
             if not task: STOP_EVENT.wait(5)
         finally:
             if task:
-                try: db_exec("DELETE FROM task_queue WHERE id = ?", (task[0],))
+                try:
+                    # [PATCH 3] UPDATE status='done' вместо DELETE
+                    db_exec("UPDATE task_queue SET status = 'done' WHERE id = ?", (task[0],))
                 except Exception:
-                    logger.exception(f"Не удалось удалить завершённую задачу: task_id={task[0]} worker_id={worker_id}")
+                    logger.exception(f"Не удалось пометить задачу done: task_id={task[0]} worker_id={worker_id}")
 
 # =====================================================================
 # АДМИН-КОМАНДЫ
@@ -856,7 +914,6 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
                 reply("Ошибка при сжатии базы.")
         elif command == "/test":
             reply("Запускаю внутренние тесты...")
-            # Эмуляция тестов логики
             try:
                 assert CheckResult.DONE.value == "done"
                 assert CheckResult.NOT_DONE.value == "not_done"
@@ -897,7 +954,8 @@ def process_message(vk, event):
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
         
-        if user_id != ADMIN_ID and is_banned(user_id):
+        # [PATCH 2] is_banned and not is_admin
+        if is_banned(user_id) and not is_admin(user_id):
             return
         
         text = message.get("text", "").strip()
@@ -949,24 +1007,24 @@ def process_message(vk, event):
 
         if chat_type == "private": return
 
+        # [FIX] Проверка на пустой текст до удаления старых сообщений
         if not text:
-            if cmid: schedule_delete(peer_id, cmid, 0)
             return
 
-        if LINK_PATTERN.search(text) and cmid:
+        # [PATCH 2] СНАЧАЛА проверка на ссылку — ПОТОМ delete
+        if not LINK_PATTERN.search(text):
+            send_msg(vk, peer_id, "Пожалуйста, отправьте ссылку.", track_user_id=user_id, delete_after=30)
+            return
+        if cmid:
             schedule_delete(peer_id, cmid, 0)
 
         clear_user_messages(vk, peer_id, user_id)
 
-        if not LINK_PATTERN.search(text):
-            send_msg(vk, peer_id, "Пожалуйста, отправьте ссылку.", track_user_id=user_id, delete_after=30)
-            return
-
         with STATE_LOCK:
             previous = last_command_times.get((peer_id, user_id), 0)
             too_fast = now - previous < COMMAND_COOLDOWN
-            if not too_fast: last_command_times[(peer_id, user_id)] = now
-
+            # [PATCH 2] ВСЕГДА обновляем время, чтобы не копить блокировку
+            last_command_times[(peer_id, user_id)] = now
         if too_fast: return
 
         link = normalize_link(text, vk)
@@ -1006,7 +1064,6 @@ def backup_database():
             source.backup(target)
             target.close()
             
-        # Проверка целостности бэкапа
         check_conn = sqlite3.connect(backup_path)
         check_conn.execute("SELECT 1")
         check_conn.close()
@@ -1037,11 +1094,23 @@ def cleanup_database():
     now = int(time.time())
     with database(write=True) as conn:
         conn.execute("DELETE FROM auth_sessions WHERE created_at < ?", (now - AUTH_SESSION_TTL,))
-        conn.execute("DELETE FROM task_queue WHERE status = 'pending' AND created_at < ?", (now - TASK_TTL,))
+        # [PATCH 1] Добавили очистку старых 'done' задач
+        conn.execute("DELETE FROM task_queue WHERE status IN ('pending', 'processing', 'done') AND created_at < ?", (now - TASK_TTL,))
         conn.execute("DELETE FROM queue_events WHERE created_at < ?", (now - 7 * 86400,))
         for chat_type in CHAT_TYPES:
+            # [PATCH 1] Безопасный DELETE ... NOT IN через SELECT id
+            rows = conn.execute(
+                "SELECT id FROM queue_events WHERE chat_type = ? ORDER BY id DESC LIMIT ?",
+                (chat_type, NEW_FOREIGN_LINKS_REQUIRED + 1),
+            ).fetchall()
+            ids = [r[0] for r in rows]
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                conn.execute(
+                    f"DELETE FROM queue_events WHERE chat_type = ? AND id NOT IN ({placeholders})",
+                    (chat_type, *ids),
+                )
             conn.execute(f"DELETE FROM vip_{chat_type} WHERE expires_at > 0 AND expires_at <= ?", (now,))
-            conn.execute("DELETE FROM queue_events WHERE chat_type = ? AND id NOT IN (SELECT id FROM queue_events WHERE chat_type = ? ORDER BY id DESC LIMIT ?)", (chat_type, chat_type, NEW_FOREIGN_LINKS_REQUIRED + 1))
 
 def maintenance_loop():
     last_backup = time.time()
@@ -1086,6 +1155,12 @@ def handle_sigterm(signum, frame):
     STOP_EVENT.set()
     with delete_condition:
         delete_condition.notify_all()
+    # [FIX] Освобождаем файловый лок при выходе
+    try:
+        lock_file = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "bot.lock")
+        if os.path.exists(lock_file):
+            os.remove(lock_file)
+    except Exception: pass
 
 def validate_settings():
     missing = [name for name, value in (("VK_TOKEN", VK_TOKEN), ("VK_CLIENT_ID", CLIENT_ID)) if not value]
@@ -1133,6 +1208,7 @@ def main():
             vk_session = create_vk_api()
             vk = vk_session.get_api()
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID, wait=25)
+            # [FIX] Сброс backoff при успешном подключении
             backoff = 5 
             
             for event in longpoll.listen():
