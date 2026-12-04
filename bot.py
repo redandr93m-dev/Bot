@@ -718,7 +718,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         parts = ["❌ Вы не выполнили условия очереди. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
-        send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id
+        send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id) 
         def process_message(vk, event):
     try:
         message = event.obj.message
