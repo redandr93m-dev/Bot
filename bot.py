@@ -591,6 +591,13 @@ def check_action(api, user_id, chat_type, target_link):
         if chat_type == "comment": return comments_contain_action(api, kind, owner, item, user_id)
         if chat_type == "subscribe":
             try:
+                # Если ссылка короткая, получаем ID группы
+                if kind not in ["club", "public"]:
+                    resolved = api_call(api.utils.resolveScreenName, screen_name=target_link.split("/")[-1])
+                    if resolved and resolved.get("type") == "group":
+                        owner = resolved["object_id"]
+                
+                # Проверяем подписку по ID
                 response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
                 return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
             except ApiError as e:
