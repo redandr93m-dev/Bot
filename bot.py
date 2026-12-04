@@ -1,4 +1,3 @@
-
 import base64
 import fcntl
 import hashlib
@@ -530,7 +529,7 @@ def link_type_description(chat_type):
 # ПРОВЕРКА ДЕЙСТВИЙ
 # =====================================================================
 def comment_has_enough_words(text):
-    text = re.sub(r"$$[^|$$]+\|([^$$]+)$$", r"\1", text or "")
+    text = re.sub(r"\[[^|]+\|([^\]]+)\]", r"\1", text or "")
     words = re.findall(r"[^\W_]+(?:[-'][^\W_]+)*", text, flags=re.UNICODE)
     return len(words) >= 4
 
@@ -719,14 +718,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id) 
-        def process_message(vk, event):
+        
+def process_message(vk, event):
     try:
         message = event.obj.message
         if message.get("out"): return
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
 
-        # Сначала проверяем бан/админку (патч #2)
         if is_banned(user_id) and not is_admin(user_id):
             return
 
@@ -745,7 +744,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         command = get_payload_command(message)
         lower = text.lower()
 
-        # Команды бота (приветствие, меню)
         if lower in {"/start", "начать", "привет"}:
             clear_user_messages(vk, peer_id, user_id)
             send_msg(vk, peer_id, get_welcome_text(chat_type), keyboard=get_main_keyboard(), attachment=get_welcome_photo(vk, chat_type), track_user_id=user_id)
@@ -780,7 +778,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
         if chat_type == "private": return
 
-        # СНАЧАЛА проверка на ссылку — ПОТОМ удаление сообщения (патч #2)
         if not LINK_PATTERN.search(text):
             send_msg(vk, peer_id, "Пожалуйста, отправьте ссылку.", track_user_id=user_id, delete_after=30)
             return
