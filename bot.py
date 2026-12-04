@@ -698,7 +698,7 @@ def enqueue_task(user_id, peer_id, chat_type, link):
 
 def take_task():
     with database(write=True) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        # Убрали BEGIN IMMEDIATE, так как database(write=True) уже делает это
         task = conn.execute("SELECT id, user_id, peer_id, chat_type, link FROM task_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1").fetchone()
         if task:
             conn.execute("UPDATE task_queue SET status = 'processing', started_at = ? WHERE id = ?", (int(time.time()), task[0]))
