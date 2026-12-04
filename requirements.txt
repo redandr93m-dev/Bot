@@ -1,5 +1,5 @@
-vk_api
-requests
-flask
-cryptography
-urllib3
+vk_api==11.9.9
+requests==2.31.0
+flask==3.0.0
+cryptography==42.0.2
+urllib3==2.2.0
