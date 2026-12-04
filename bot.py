@@ -68,11 +68,11 @@ except Exception:
 
 WORKER_COUNT = 3
 QUEUE_LIMIT = 15
-CHECK_LINKS_COUNT = 15 
-NEW_FOREIGN_LINKS_REQUIRED = 5 
+CHECK_LINKS_COUNT = 15
+NEW_FOREIGN_LINKS_REQUIRED = 5
 AUTH_SESSION_TTL = 900
 TASK_TTL = 1800
-MESSAGE_TTL = 180 
+MESSAGE_TTL = 180
 COMMAND_COOLDOWN = 3
 MAX_COMMENT_PAGES = 5
 MAX_REPOST_PAGES = 5
@@ -175,9 +175,9 @@ def init_db():
                 conn.execute(f"CREATE TABLE IF NOT EXISTS queue_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, link TEXT, type TEXT)")
                 conn.execute(f"CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)")
                 ensure_column(conn, f"vip_{chat_type}", "expires_at", "INTEGER DEFAULT 0")
-            
+
             conn.execute("UPDATE task_queue SET status = 'pending', started_at = 0 WHERE status = 'processing'")
-            
+
             rows = conn.execute("SELECT user_id, access_token FROM user_tokens").fetchall()
             for user_id, value in rows:
                 if value and not value.startswith("fernet:"):
@@ -251,23 +251,23 @@ def api_call(method, **kwargs):
             if code in {6, 9, 10} and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            
+
             err_key = f"VK_ERROR_{code}"
             LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
             if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
                 logger.warning(f"Ошибка VK API (code={code}). Повторений: {LOG_ERROR_COUNTER[err_key]}")
-            
+
             raise VerificationUnavailable() from None
         except requests.RequestException:
             if attempt < 2:
                 time.sleep(attempt + 1)
                 continue
-            
+
             err_key = "VK_NETWORK_TIMEOUT"
             LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
             if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
                 logger.warning(f"Сетевая ошибка ВК. Повторений: {LOG_ERROR_COUNTER[err_key]}")
-                
+
             raise VerificationUnavailable() from None
 
 # =====================================================================
@@ -347,15 +347,15 @@ def deletion_loop():
                 delete_condition.wait(timeout=1)
             if STOP_EVENT.is_set(): break
             if not delete_heap: continue
-            
+
             delay = delete_heap[0][0] - time.monotonic()
             if delay > 0:
                 delete_condition.wait(timeout=delay)
                 continue
             _, _, peer_id, cmid = heapq.heappop(delete_heap)
-        
+
         try:
-            time.sleep(0.1) # [FIX] Задержка для защиты от Flood Control при удалении
+            time.sleep(0.1)
             vk.messages.delete(peer_id=peer_id, cmids=str(cmid), delete_for_all=1)
         except ApiError as exc:
             logger.warning(f"Не удалось удалить сообщение: peer_id={peer_id} cmid={cmid} vk_code={getattr(exc, 'code', None)}")
@@ -366,13 +366,18 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
     kwargs_base = {"peer_id": peer_id, "message": text, "dont_parse_links": 1}
     if keyboard: kwargs_base["keyboard"] = keyboard.get_keyboard()
     if attachment: kwargs_base["attachment"] = attachment
-    
+
     result = None
     for attempt in range(3):
         kwargs = dict(kwargs_base)
         kwargs["random_id"] = random.randint(1, 2147483647)
         try:
-            result = vk.messages.send(**kwargs)
+            global LAST_API_CALL
+            with API_LOCK:
+                delay = API_MIN_INTERVAL - (time.monotonic() - LAST_API_CALL)
+                if delay > 0: time.sleep(delay)
+                result = vk.messages.send(**kwargs)
+                LAST_API_CALL = time.monotonic()
             break
         except ApiError as e:
             code = getattr(e, "code", None)
@@ -387,7 +392,7 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
             else: return None
 
     if not result: return None
-    
+
     cmid = None
     if isinstance(result, int):
         if track_user_id or delete_after:
@@ -397,7 +402,7 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
                     if delay > 0: time.sleep(delay)
                     response = vk.messages.getById(message_ids=str(result))
                     LAST_API_CALL = time.monotonic()
-                    
+
                 items = response.get("items", [])
                 if items:
                     cmid = items[0].get("conversation_message_id")
@@ -405,17 +410,17 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
                 logger.exception("Сообщение отправлено, но не удалось получить cmid")
     elif isinstance(result, dict):
         cmid = result.get("conversation_message_id")
-        
+
     if cmid and track_user_id:
         with STATE_LOCK:
             key = (peer_id, track_user_id)
             entries = tracked_messages.setdefault(key, [])
             entries.append((cmid, time.time()))
             tracked_messages[key] = entries[-10:]
-    
+
     if cmid and delete_after:
         schedule_delete(peer_id, cmid, delete_after)
-    
+
     return result
 
 def clear_user_messages(vk, peer_id, user_id):
@@ -432,7 +437,7 @@ def get_auth_url(user_id):
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
     state = secrets.token_urlsafe(32)
     db_exec("INSERT OR REPLACE INTO auth_sessions (user_id, code_verifier, device_id, state, created_at) VALUES (?, ?, '', ?, ?)", (user_id, verifier, state, int(time.time())))
-    
+
     params = {
         "response_type": "code", "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI,
         "scope": "wall,friends,groups,likes,offline", "state": state,
@@ -467,7 +472,7 @@ def health():
     if STOP_EVENT.is_set(): return "Stopping", 503
     if not REQUIRED_THREADS: return "Starting", 503
     if not all(thread.is_alive() for thread in REQUIRED_THREADS): return "Degraded", 503
-    try: 
+    try:
         db_exec("SELECT 1", fetch=True)
         with database() as conn:
             processing = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'processing'").fetchone()[0]
@@ -483,40 +488,40 @@ def health():
 def callback():
     params = request.args if request.method == "GET" else request.form
     code, state, device_id = params.get("code", ""), params.get("state", ""), params.get("device_id", "")
-    if not code or not state or len(code) > 1000 or len(state) > 1000: 
+    if not code or not state or len(code) > 1000 or len(state) > 1000:
         return "Ошибка: неполный или слишком длинный ответ", 400
-    
+
     with database(write=True) as conn:
         session = conn.execute("SELECT user_id, code_verifier FROM auth_sessions WHERE state = ? AND created_at >= ?", (state, int(time.time()) - AUTH_SESSION_TTL)).fetchone()
         if session: conn.execute("DELETE FROM auth_sessions WHERE state = ?", (state,))
-    
-    if not session: 
+
+    if not session:
         logger.warning(f"[AUTH] Сессия истекла для state={state[:5]}...")
         return "Сессия истекла", 400
-        
+
     user_id, verifier = session
-    
+
     payload = {"grant_type": "authorization_code", "code": code, "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI, "code_verifier": verifier, "device_id": device_id, "state": state}
     if CLIENT_SECRET: payload["client_secret"] = CLIENT_SECRET
-    
+
     try:
         response = requests.post("https://id.vk.ru/oauth2/auth", data=payload, timeout=(10, 20))
-        if response.status_code != 200: 
+        if response.status_code != 200:
             logger.warning(f"[AUTH] Ошибка сервера авторизации: {response.status_code}")
             return "Ошибка сервера авторизации", 502
         data = response.json()
         if not isinstance(data, dict): return "Некорректный ответ", 502
-    except Exception: 
+    except Exception:
         logger.exception("[AUTH] Не удалось связаться с VK ID")
         return "Не удалось связаться с VK ID", 502
-    
-    if not data.get("access_token"): 
+
+    if not data.get("access_token"):
         logger.warning(f"[AUTH] VK ID отклонил авторизацию для user_id={user_id}")
         return "VK ID отклонил авторизацию", 400
-    if str(data.get("user_id")) != str(user_id): 
+    if str(data.get("user_id")) != str(user_id):
         logger.warning(f"[AUTH] Попытка авторизации чужого аккаунта: {data.get('user_id')} != {user_id}")
         return "Другой аккаунт", 403
-    
+
     db_exec("INSERT OR REPLACE INTO user_tokens(user_id, access_token) VALUES (?, ?)", (user_id, encrypt_token(data["access_token"])))
     logger.info(f"[AUTH] Успешная авторизация user_id={user_id}")
     try:
@@ -543,7 +548,7 @@ def normalize_link(text, vk):
     parsed = urlparse(raw)
     path = parsed.path.strip("/")
     match = OBJECT_PATTERN.fullmatch(path)
-    
+
     if match:
         kind, owner, item = match.group(1).lower(), int(match.group(2)), int(match.group(3) or 0)
         if kind in {"wall", "video", "clip"} and not item: return None
@@ -551,7 +556,7 @@ def normalize_link(text, vk):
         canonical = f"https://vk.com/{kind}{owner}"
         if kind in {"wall", "video", "clip"}: canonical += f"_{item}"
         return canonical
-    
+
     if not re.fullmatch(r"[A-Za-z0-9_.]+", path): return None
     resolved = api_call(vk.utils.resolveScreenName, screen_name=path)
     if not resolved: return None
@@ -580,7 +585,7 @@ def link_type_description(chat_type):
 # ПРОВЕРКА ДЕЙСТВИЙ
 # =====================================================================
 def comment_has_enough_words(text):
-    text = re.sub(r"\[[^|\]]+\|([^\]]+)\]", r"\1", text or "")
+    text = re.sub(r"$$[^|$$]+\|([^$$]+)$$", r"\1", text or "")
     words = re.findall(r"[^\W_]+(?:[-'][^\W_]+)*", text, flags=re.UNICODE)
     return len(words) >= 4
 
@@ -666,21 +671,23 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
     position = None
 
     with database(write=True) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
         if not admin:
             last_event = conn.execute("SELECT id FROM queue_events WHERE chat_type = ? AND user_id = ? ORDER BY id DESC LIMIT 1", (chat_type, user_id)).fetchone()
             if last_event:
                 newer = conn.execute("SELECT COUNT(*) FROM queue_events WHERE chat_type = ? AND id > ? AND user_id != ?", (chat_type, last_event[0], user_id)).fetchone()[0]
                 remaining = NEW_FOREIGN_LINKS_REQUIRED - newer
                 if remaining > 0: error = f"Снова прислать ссылку вы сможете после {remaining} чужих публикаций."
-        
+
         if not error:
             conn.execute(f"DELETE FROM queue_{chat_type} WHERE link = ? AND user_id = ?", (link, user_id))
             conn.execute(f"INSERT INTO queue_{chat_type} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
             conn.execute("INSERT INTO queue_events (chat_type, user_id, created_at) VALUES (?, ?, ?)", (chat_type, user_id, int(time.time())))
             conn.execute(f"DELETE FROM queue_{chat_type} WHERE id NOT IN (SELECT id FROM queue_{chat_type} ORDER BY id DESC LIMIT ?)", (QUEUE_LIMIT,))
             position = conn.execute(f"SELECT COUNT(*) FROM queue_{chat_type} WHERE user_id != ?", (user_id,)).fetchone()[0]
-        
-        # [FIX] Убрали conn.commit(), так как database(write=True) делает это автоматически
+
+        conn.commit()
 
     if error:
         send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -695,24 +702,25 @@ def enqueue_task(user_id, peer_id, chat_type, link):
     with database(write=True) as conn:
         active = conn.execute("SELECT 1 FROM task_queue WHERE user_id = ? AND chat_type = ? AND status IN ('pending', 'processing') LIMIT 1", (user_id, chat_type)).fetchone()
         if active: return "Ваша предыдущая заявка ещё проверяется."
-        
+
         count = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status IN ('pending', 'processing')").fetchone()[0]
         if count >= 100: return "Очередь проверок заполнена. Попробуйте позже."
-        
+
         conn.execute("INSERT INTO task_queue (user_id, peer_id, chat_type, link, status, created_at, started_at) VALUES (?, ?, ?, ?, 'pending', ?, 0)", (user_id, peer_id, chat_type, link, int(time.time())))
     return None
 
 def take_task():
     with database(write=True) as conn:
-        # [FIX] Убрали conn.execute("BEGIN IMMEDIATE") и conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
         task = conn.execute("SELECT id, user_id, peer_id, chat_type, link FROM task_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1").fetchone()
         if task:
             conn.execute("UPDATE task_queue SET status = 'processing', started_at = ? WHERE id = ?", (int(time.time()), task[0]))
+        conn.commit()
     return task
 
 def process_task(vk, task_id, user_id, peer_id, chat_type, link):
     if chat_type not in CHAT_TYPES: return
-    
+
     if is_admin(user_id):
         add_to_queue(vk, peer_id, chat_type, user_id, link)
         return
@@ -723,7 +731,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         return
 
     api = create_vk_api(token).get_api()
-    
+
     if chat_type in {"like", "repost", "comment"}:
         try:
             user_info = api_call(api.users.get, user_ids=str(user_id), fields="is_closed")
@@ -733,7 +741,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         except Exception:
             pass
 
-    # 1. VIP
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
     failed_vip = []
     for row in vip_rows:
@@ -753,16 +760,15 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         return
 
-    # 2. Очередь
     logger.info(f"[QUEUE] Начало проверки очереди для user_id={user_id}")
     queue_rows = db_exec(f"SELECT link FROM queue_{chat_type} WHERE user_id != ? ORDER BY id DESC LIMIT ?", (user_id, CHECK_LINKS_COUNT), fetch=True)
     failed_queue = []
     for row in queue_rows:
         target = row[0]
         result = check_action(api, user_id, chat_type, target)
-        
+
         logger.info(f"[QUEUE] task_id={task_id} user_id={user_id} target={target} result={result.value}")
-        
+
         if result == CheckResult.AUTH_REQUIRED:
             ask_authorization(vk, peer_id, user_id)
             return
@@ -789,20 +795,20 @@ def worker_loop(worker_id):
                 logger.warning(f"Воркер {worker_id}: база заблокирована, жду 2 с")
                 STOP_EVENT.wait(2)
                 continue
-                
+
             if not task:
                 STOP_EVENT.wait(2)
                 continue
-            
+
             task_id, user_id, peer_id, chat_type, link = task
             vk = create_vk_api().get_api()
-            
+
             started = time.monotonic()
             try:
                 process_task(vk, task_id, user_id, peer_id, chat_type, link)
             finally:
                 logger.info(f"Задача завершена: task_id={task_id} duration={time.monotonic() - started:.2f}s")
-                
+
         except Exception:
             logger.exception(f"Ошибка воркера {worker_id}")
             if not task: STOP_EVENT.wait(5)
@@ -935,10 +941,10 @@ def process_message(vk, event):
         if message.get("out"): return
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
-        
+
         if is_banned(user_id) and not is_admin(user_id):
             return
-        
+
         text = message.get("text", "").strip()
         cmid = message.get("conversation_message_id")
         message_id = cmid or message.get("id")
@@ -971,7 +977,7 @@ def process_message(vk, event):
             clear_user_messages(vk, peer_id, user_id)
             send_msg(vk, peer_id, get_how_it_works_text(), track_user_id=user_id)
             return
-            
+
         if command == "vip_info" or "заказать vip" in lower:
             clear_user_messages(vk, peer_id, user_id)
             send_msg(vk, peer_id, f"Для покупки VIP напишите администратору:\n{ADMIN_LINK}", track_user_id=user_id)
@@ -1032,22 +1038,22 @@ def process_message(vk, event):
 def backup_database():
     backup_dir = os.path.join(os.path.dirname(DB_PATH), "backups")
     os.makedirs(backup_dir, exist_ok=True)
-    
+
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     backup_path = os.path.join(backup_dir, f"bot_backup_{timestamp}.db")
-    
+
     try:
         with database() as source:
             target = sqlite3.connect(backup_path)
             source.backup(target)
             target.close()
-            
+
         check_conn = sqlite3.connect(backup_path)
         check_conn.execute("SELECT 1")
         check_conn.close()
-        
+
         logger.info(f"Резервная копия базы создана и проверена: {backup_path}")
-        
+
         backups = sorted([f for f in os.listdir(backup_dir) if f.startswith("bot_backup_")])
         if len(backups) > 3:
             for old_file in backups[:-3]:
@@ -1095,11 +1101,11 @@ def maintenance_loop():
         try:
             cleanup_memory()
             cleanup_database()
-            
+
             if time.time() - last_backup > 86400:
                 backup_database()
                 last_backup = time.time()
-                
+
             if time.time() - last_db_check > 3600:
                 try:
                     with database() as conn:
@@ -1108,10 +1114,10 @@ def maintenance_loop():
                 except Exception:
                     logger.exception("Ошибка проверки целостности базы")
                     last_db_check = time.time()
-                    
+
         except Exception:
             logger.exception("Ошибка фонового обслуживания базы")
-        
+
         if int(time.time()) % 600 < 60:
             try:
                 with database() as conn:
@@ -1120,7 +1126,7 @@ def maintenance_loop():
                 logger.info(f"Метрики: В ожидании задач: {pending}, В обработке: {processing}, Очередь удалений: {len(delete_heap)}")
             except Exception:
                 pass
-                
+
         STOP_EVENT.wait(60)
 
 # =====================================================================
@@ -1163,32 +1169,32 @@ def main():
     lock_fd = acquire_lock()
     validate_settings()
     init_db()
-    
+
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
-    
+
     REQUIRED_THREADS.append(threading.Thread(target=deletion_loop, daemon=True))
     REQUIRED_THREADS.append(threading.Thread(target=maintenance_loop, daemon=True))
-    for i in range(WORKER_COUNT): 
+    for i in range(WORKER_COUNT):
         REQUIRED_THREADS.append(threading.Thread(target=worker_loop, args=(i,), daemon=True))
     REQUIRED_THREADS.append(threading.Thread(target=run_flask, daemon=True))
-    
+
     for t in REQUIRED_THREADS: t.start()
-    
+
     logger.info("Бот успешно запущен")
-    
+
     backoff = 5
     while not STOP_EVENT.is_set():
         try:
             vk_session = create_vk_api()
             vk = vk_session.get_api()
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID, wait=25)
-            backoff = 5 
-            
+            backoff = 5
+
             for event in longpoll.listen():
                 if STOP_EVENT.is_set(): break
                 if event.type == VkBotEventType.MESSAGE_NEW: process_message(vk, event)
-            
+
         except Exception:
             if STOP_EVENT.is_set(): break
             logger.exception(f"Ошибка LongPoll. Перезапуск через {backoff} сек.")
