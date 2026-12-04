@@ -69,8 +69,8 @@ CHECK_LINKS_COUNT = 15
 NEW_FOREIGN_LINKS_REQUIRED = 5 
 AUTH_SESSION_TTL = 900
 TASK_TTL = 1800
-MESSAGE_TTL = 300
-COMMAND_COOLDOWN = 5
+MESSAGE_TTL = 180 # 3 минуты для списков
+COMMAND_COOLDOWN = 3
 MAX_COMMENT_PAGES = 5
 MAX_REPOST_PAGES = 5
 API_MIN_INTERVAL = 0.4
@@ -154,6 +154,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS user_tokens (user_id INTEGER PRIMARY KEY, access_token TEXT);
                 CREATE TABLE IF NOT EXISTS auth_sessions (user_id INTEGER PRIMARY KEY, code_verifier TEXT, device_id TEXT, state TEXT, created_at INTEGER DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS banned_users (user_id INTEGER PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS task_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, peer_id INTEGER, chat_type TEXT, link TEXT, status TEXT DEFAULT 'pending', created_at INTEGER DEFAULT 0, started_at INTEGER DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS queue_events (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_type TEXT NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS app_meta (name TEXT PRIMARY KEY, value TEXT);
@@ -171,7 +172,6 @@ def init_db():
                 conn.execute(f"CREATE TABLE IF NOT EXISTS vip_{chat_type} (id INTEGER PRIMARY KEY AUTOINCREMENT, link TEXT, type TEXT, expires_at INTEGER DEFAULT 0)")
                 ensure_column(conn, f"vip_{chat_type}", "expires_at", "INTEGER DEFAULT 0")
             
-            # Восстановление зависших задач (processing -> pending)
             conn.execute("UPDATE task_queue SET status = 'pending', started_at = 0 WHERE status = 'processing'")
             
             rows = conn.execute("SELECT user_id, access_token FROM user_tokens").fetchall()
@@ -198,6 +198,9 @@ def load_user_token(user_id):
 
 def is_admin(user_id):
     return bool(db_exec("SELECT 1 FROM admins WHERE user_id = ?", (user_id,), fetch=True))
+
+def is_banned(user_id):
+    return bool(db_exec("SELECT 1 FROM banned_users WHERE user_id = ?", (user_id,), fetch=True))
 
 # =====================================================================
 # VK API
@@ -281,9 +284,9 @@ def get_how_it_works_text():
         "🤖 Как это работает:\n\n"
         "1️⃣ Отправьте ссылку в нужный чат.\n"
         "2️⃣ Бот попросит авторизоваться (чтобы проверить ваши действия).\n"
-        "3️⃣ Перед добавлением вашей ссылки, бот проверит, выполнили ли вы ВСЕ чужие задания из очереди.\n"
-        "4️⃣ Если всё выполнено — ваша ссылка встанет в очередь.\n"
-        f"5️⃣ Чтобы добавить новую ссылку, нужно дождаться {NEW_FOREIGN_LINKS_REQUIRED} новых чужих ссылок и снова выполнить все задания."
+        "3️⃣ Бот пришлет список ссылок (VIP и очередь). Лайкните/репостните их.\n"
+        "4️⃣ Пришлите ссылку заново. Если всё выполнено — она встанет в очередь.\n"
+        f"5️⃣ Чтобы добавить новую ссылку, нужно дождаться {NEW_FOREIGN_LINKS_REQUIRED} новых чужих ссылок."
     )
 
 def get_welcome_photo(vk, chat_type):
@@ -378,7 +381,7 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
             key = (peer_id, track_user_id)
             entries = tracked_messages.setdefault(key, [])
             entries.append((cmid, time.time()))
-            tracked_messages[key] = entries[-30:]
+            tracked_messages[key] = entries[-10:]
     
     if cmid and delete_after:
         schedule_delete(peer_id, cmid, delete_after)
@@ -592,7 +595,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
             if last_event:
                 newer = conn.execute("SELECT COUNT(*) FROM queue_events WHERE chat_type = ? AND id > ? AND user_id != ?", (chat_type, last_event[0], user_id)).fetchone()[0]
                 remaining = NEW_FOREIGN_LINKS_REQUIRED - newer
-                if remaining > 0: error = f"Новую ссылку пока добавить нельзя. Осталось чужих публикаций: {remaining}."
+                if remaining > 0: error = f"Снова прислать ссылку вы сможете после {remaining} чужих публикаций."
         
         if not error:
             conn.execute(f"DELETE FROM queue_{chat_type} WHERE link = ? AND user_id = ?", (link, user_id))
@@ -602,10 +605,11 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
             position = conn.execute(f"SELECT COUNT(*) FROM queue_{chat_type}").fetchone()[0]
 
     if error:
-        send_msg(vk, peer_id, error, track_user_id=user_id, delete_after=MESSAGE_TTL)
+        send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
         return False
 
-    send_msg(vk, peer_id, f"Ваша ссылка добавлена в очередь:\n{link}\n\nПозиция: {position}", keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=MESSAGE_TTL)
+    msg = f"✅ Успешно!\nВаша ссылка добавлена в очередь.\n\n🔗 Ссылка: {link}\n📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n⏳ *Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} новых чужих публикаций.*"
+    send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), track_user_id=user_id)
     return True
 
 def enqueue_task(user_id, peer_id, chat_type, link):
@@ -639,7 +643,16 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         return
 
     api = create_vk_api(token).get_api()
-    send_msg(vk, peer_id, "Заявка принята. Проверяю условия...", track_user_id=user_id, delete_after=MESSAGE_TTL)
+    
+    # Проверка на закрытый профиль (только для чатов, где это важно)
+    if chat_type in {"like", "repost", "comment"}:
+        try:
+            user_info = api_call(api.users.get, user_ids=str(user_id), fields="is_closed")
+            if user_info and user_info[0].get("is_closed"):
+                send_msg(vk, peer_id, "❌ У вас закрытый профиль. Бот не сможет проверить ваши действия. Пожалуйста, откройте настройки профиля и разрешите доступ к стене.", track_user_id=user_id, delete_after=MESSAGE_TTL)
+                return
+        except Exception:
+            pass
 
     # 1. VIP
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
@@ -654,10 +667,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             failed_vip.append(target)
 
     if failed_vip:
-        parts = [f"❌ [id{user_id}|Вы] не выполнили условия VIP:"]
+        parts = ["❌ Вы не выполнили условия VIP. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_vip, start=1): parts.append(f"{i}. {target}")
-        parts.append("\nПодпишитесь и пришлите ссылку заново.")
-        parts.append(f"\nVIP и вопросы: {ADMIN_LINK}")
+        clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         return
 
@@ -677,13 +689,13 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             failed_queue.append(target)
 
     if failed_queue:
-        parts = [f"❌ [id{user_id}|Вы] не выполнили условия очереди:"]
+        parts = ["❌ Вы не выполнили условия очереди. Пожалуйста, выполните задания и пришлите ссылку заново:"]
         for i, target in enumerate(failed_queue, start=1): parts.append(f"{i}. {target}")
-        parts.append("\nВыполните эти задания и пришлите ссылку заново.")
-        parts.append(f"\nVIP и вопросы: {ADMIN_LINK}")
+        clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         return
 
+    # Если всё ок, add_to_queue сам пришлет сообщение
     add_to_queue(vk, peer_id, chat_type, user_id, link)
 
 def worker_loop(worker_id):
@@ -723,7 +735,17 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     def reply(message): send_msg(vk, peer_id, message)
 
     try:
-        if command == "/addadmin":
+        if command == "/ban":
+            if len(parts) != 2: return reply("Формат: /ban ID")
+            target_id = int(parts[1])
+            db_exec("INSERT OR IGNORE INTO banned_users(user_id) VALUES (?)", (target_id,))
+            reply(f"Пользователь {target_id} забанен.")
+        elif command == "/unban":
+            if len(parts) != 2: return reply("Формат: /unban ID")
+            target_id = int(parts[1])
+            db_exec("DELETE FROM banned_users WHERE user_id = ?", (target_id,))
+            reply(f"Пользователь {target_id} разбанен.")
+        elif command == "/addadmin":
             if user_id != ADMIN_ID: return reply("Только владелец.")
             if len(parts) != 2: return reply("Формат: /addadmin ID")
             target_id = int(parts[1])
@@ -804,6 +826,10 @@ def process_message(vk, event):
         if message.get("out"): return
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
+        
+        # Проверка на бан (игнорируем полностью)
+        if is_banned(user_id): return
+        
         text = message.get("text", "").strip()
         cmid = message.get("conversation_message_id")
         message_id = cmid or message.get("id")
@@ -854,14 +880,18 @@ def process_message(vk, event):
         if chat_type == "private": return
 
         if not text:
-            if cmid: schedule_delete(peer_id, cmid, 30)
+            if cmid: schedule_delete(peer_id, cmid, 0)
             return
 
+        # Удаляем сообщение пользователя, если это ссылка (для чистоты чата)
+        if LINK_PATTERN.search(text) and cmid:
+            schedule_delete(peer_id, cmid, 0)
+
+        # Удаляем предыдущие сообщения бота этому юзеру
         clear_user_messages(vk, peer_id, user_id)
 
         if not LINK_PATTERN.search(text):
-            if cmid: schedule_delete(peer_id, cmid, 30)
-            send_msg(vk, peer_id, "Только ссылки.", track_user_id=user_id, delete_after=30)
+            send_msg(vk, peer_id, "Пожалуйста, отправьте ссылку.", track_user_id=user_id, delete_after=30)
             return
 
         with STATE_LOCK:
@@ -870,31 +900,25 @@ def process_message(vk, event):
             if not too_fast: last_command_times[(peer_id, user_id)] = now
 
         if too_fast:
-            send_msg(vk, peer_id, "Подождите пару секунд.", track_user_id=user_id, delete_after=30)
-            return
+            return # Просто игнорируем частые сообщения
 
         link = normalize_link(text, vk)
         if not link or not link_allowed(chat_type, link):
-            if cmid: schedule_delete(peer_id, cmid, 30)
             send_msg(vk, peer_id, f"Нужна {link_type_description(chat_type)}.", track_user_id=user_id, delete_after=30)
             return
 
         if is_admin(user_id):
             add_to_queue(vk, peer_id, chat_type, user_id, link)
-            if cmid: schedule_delete(peer_id, cmid, 30)
             return
 
         if not load_user_token(user_id):
             ask_authorization(vk, peer_id, user_id)
-            if cmid: schedule_delete(peer_id, cmid, 30)
             return
 
         error = enqueue_task(user_id, peer_id, chat_type, link)
         if error:
             send_msg(vk, peer_id, error, track_user_id=user_id, delete_after=30)
             return
-
-        if cmid: schedule_delete(peer_id, cmid, 30)
 
     except Exception:
         logger.exception("Ошибка обработки сообщения")
@@ -965,7 +989,7 @@ def main():
             vk_session = create_vk_api()
             vk = vk_session.get_api()
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID, wait=25)
-            backoff = 5 # Сброс backoff при успешном переподключении
+            backoff = 5
             
             for event in longpoll.listen():
                 if STOP_EVENT.is_set(): break
