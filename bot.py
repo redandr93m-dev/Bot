@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import hashlib
 import heapq
 import itertools
@@ -13,6 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
+import faulthandler
 from contextlib import contextmanager
 from enum import Enum
 from urllib.parse import urlencode, urlparse
@@ -28,7 +30,7 @@ from vk_api.exceptions import ApiError
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 
 # =====================================================================
-# ЛОГИ
+# ЛОГИ И ДИАГНОСТИКА
 # =====================================================================
 logging.basicConfig(
     level=logging.INFO,
@@ -37,6 +39,7 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("vkbot")
+faulthandler.enable()
 
 # =====================================================================
 # НАСТРОЙКИ
@@ -69,7 +72,7 @@ CHECK_LINKS_COUNT = 15
 NEW_FOREIGN_LINKS_REQUIRED = 5 
 AUTH_SESSION_TTL = 900
 TASK_TTL = 1800
-MESSAGE_TTL = 180 # 3 минуты для списков
+MESSAGE_TTL = 180 
 COMMAND_COOLDOWN = 3
 MAX_COMMENT_PAGES = 5
 MAX_REPOST_PAGES = 5
@@ -77,6 +80,7 @@ API_MIN_INTERVAL = 0.4
 
 STOP_EVENT = threading.Event()
 REQUIRED_THREADS = []
+LOG_ERROR_COUNTER = {}
 
 CHAT_NAMES = {
     "like": "Лайки 15/5 | Хаген",
@@ -247,11 +251,24 @@ def api_call(method, **kwargs):
             if code in {6, 9, 10} and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
+            
+            # Умная агрегация ошибок
+            err_key = f"VK_ERROR_{code}"
+            LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
+            if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
+                logger.warning(f"Ошибка VK API (code={code}). Повторений: {LOG_ERROR_COUNTER[err_key]}")
+            
             raise VerificationUnavailable() from None
         except requests.RequestException:
             if attempt < 2:
                 time.sleep(attempt + 1)
                 continue
+            
+            err_key = "VK_NETWORK_TIMEOUT"
+            LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
+            if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
+                logger.warning(f"Сетевая ошибка ВК. Повторений: {LOG_ERROR_COUNTER[err_key]}")
+                
             raise VerificationUnavailable() from None
 
 # =====================================================================
@@ -356,6 +373,14 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
         try:
             result = vk.messages.send(**kwargs)
             break
+        except ApiError as e:
+            # Умные повторы
+            code = getattr(e, "code", None)
+            if code in {901, 902, 7}: # Заблокировал, запрещено, нет доступа
+                logger.warning(f"Постоянная ошибка отправки (code={code}), повтор отменен.")
+                return None
+            if attempt < 2: time.sleep(2)
+            else: return None
         except Exception as e:
             logger.error(f"Ошибка отправки сообщения: {e}")
             if attempt < 2: time.sleep(2)
@@ -417,27 +442,41 @@ def ask_authorization(vk, peer_id, user_id):
 
 app = Flask(__name__)
 app.url_map.strict_slashes = False
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+
+@app.after_request
+def set_response_headers(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers.pop("X-Frame-Options", None)
+    response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors *"
+    return response
 
 @app.route("/")
 def index(): return "Bot is running!"
 
 @app.route("/health")
 def health():
+    if STOP_EVENT.is_set():
+        return "Stopping", 503
+    if not REQUIRED_THREADS:
+        return "Starting", 503
+    if not all(thread.is_alive() for thread in REQUIRED_THREADS):
+        return "Degraded", 503
     try:
         db_exec("SELECT 1", fetch=True)
     except Exception:
-        return "Database error", 500
-        
-    if not all(thread.is_alive() for thread in REQUIRED_THREADS):
-        return "Degraded", 500
-        
+        logger.exception("Ошибка проверки доступности базы")
+        return "Database error", 503
     return "OK", 200
 
 @app.route("/callback", methods=["GET", "POST"])
 def callback():
     params = request.args if request.method == "GET" else request.form
     code, state, device_id = params.get("code", ""), params.get("state", ""), params.get("device_id", "")
-    if not code or not state: return "Ошибка: неполный ответ", 400
+    if not code or not state or len(code) > 1000 or len(state) > 1000: 
+        return "Ошибка: неполный или слишком длинный ответ", 400
     
     with database(write=True) as conn:
         session = conn.execute("SELECT user_id, code_verifier FROM auth_sessions WHERE state = ? AND created_at >= ?", (state, int(time.time()) - AUTH_SESSION_TTL)).fetchone()
@@ -644,7 +683,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
     api = create_vk_api(token).get_api()
     
-    # Проверка на закрытый профиль (только для чатов, где это важно)
     if chat_type in {"like", "repost", "comment"}:
         try:
             user_info = api_call(api.users.get, user_ids=str(user_id), fields="is_closed")
@@ -695,7 +733,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         return
 
-    # Если всё ок, add_to_queue сам пришлет сообщение
     add_to_queue(vk, peer_id, chat_type, user_id, link)
 
 def worker_loop(worker_id):
@@ -722,7 +759,8 @@ def worker_loop(worker_id):
         finally:
             if task:
                 try: db_exec("DELETE FROM task_queue WHERE id = ?", (task[0],))
-                except Exception: pass
+                except Exception:
+                    logger.exception(f"Не удалось удалить завершённую задачу: task_id={task[0]} worker_id={worker_id}")
 
 # =====================================================================
 # АДМИН-КОМАНДЫ
@@ -737,7 +775,10 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     try:
         if command == "/ban":
             if len(parts) != 2: return reply("Формат: /ban ID")
-            target_id = int(parts[1])
+            try: target_id = int(parts[1])
+            except ValueError: return reply("ID должен быть целым числом.")
+            if target_id <= 0: return reply("Укажите положительный ID.")
+            if target_id == ADMIN_ID: return reply("Владельца бота заблокировать нельзя.")
             db_exec("INSERT OR IGNORE INTO banned_users(user_id) VALUES (?)", (target_id,))
             reply(f"Пользователь {target_id} забанен.")
         elif command == "/unban":
@@ -827,8 +868,8 @@ def process_message(vk, event):
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
         
-        # Проверка на бан (игнорируем полностью)
-        if is_banned(user_id): return
+        if user_id != ADMIN_ID and is_banned(user_id):
+            return
         
         text = message.get("text", "").strip()
         cmid = message.get("conversation_message_id")
@@ -883,11 +924,9 @@ def process_message(vk, event):
             if cmid: schedule_delete(peer_id, cmid, 0)
             return
 
-        # Удаляем сообщение пользователя, если это ссылка (для чистоты чата)
         if LINK_PATTERN.search(text) and cmid:
             schedule_delete(peer_id, cmid, 0)
 
-        # Удаляем предыдущие сообщения бота этому юзеру
         clear_user_messages(vk, peer_id, user_id)
 
         if not LINK_PATTERN.search(text):
@@ -899,8 +938,7 @@ def process_message(vk, event):
             too_fast = now - previous < COMMAND_COOLDOWN
             if not too_fast: last_command_times[(peer_id, user_id)] = now
 
-        if too_fast:
-            return # Просто игнорируем частые сообщения
+        if too_fast: return
 
         link = normalize_link(text, vk)
         if not link or not link_allowed(chat_type, link):
@@ -924,8 +962,31 @@ def process_message(vk, event):
         logger.exception("Ошибка обработки сообщения")
 
 # =====================================================================
-# ОЧИСТКА
+# ОЧИСТКА И БЭКАПЫ
 # =====================================================================
+def backup_database():
+    backup_dir = os.path.join(os.path.dirname(DB_PATH), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    backup_path = os.path.join(backup_dir, f"bot_backup_{timestamp}.db")
+    
+    try:
+        with database() as source:
+            target = sqlite3.connect(backup_path)
+            source.backup(target)
+            target.close()
+        logger.info(f"Резервная копия базы создана: {backup_path}")
+        
+        # Оставляем только 3 последние копии
+        backups = sorted([f for f in os.listdir(backup_dir) if f.startswith("bot_backup_")])
+        if len(backups) > 3:
+            for old_file in backups[:-3]:
+                os.remove(os.path.join(backup_dir, old_file))
+                logger.info(f"Удалена старая резервная копия: {old_file}")
+    except Exception:
+        logger.exception("Ошибка при создании резервной копии базы")
+
 def cleanup_memory():
     cutoff = time.time() - 3600
     with STATE_LOCK:
@@ -949,12 +1010,38 @@ def cleanup_database():
             conn.execute("DELETE FROM queue_events WHERE chat_type = ? AND id NOT IN (SELECT id FROM queue_events WHERE chat_type = ? ORDER BY id DESC LIMIT ?)", (chat_type, chat_type, NEW_FOREIGN_LINKS_REQUIRED + 1))
 
 def maintenance_loop():
+    last_backup = time.time()
     while not STOP_EVENT.is_set():
         try:
             cleanup_memory()
             cleanup_database()
+            
+            # Бэкап раз в 24 часа
+            if time.time() - last_backup > 86400:
+                backup_database()
+                last_backup = time.time()
+                
+            # Диагностика базы раз в час
+            if int(time.time()) % 3600 < 60:
+                try:
+                    with database() as conn:
+                        conn.execute("PRAGMA quick_check")
+                except Exception:
+                    logger.exception("Ошибка проверки целостности базы")
+                    
         except Exception:
             logger.exception("Ошибка фонового обслуживания базы")
+        
+        # Метрики в лог раз в 10 минут
+        if int(time.time()) % 600 < 60:
+            try:
+                with database() as conn:
+                    pending = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'pending'").fetchone()[0]
+                    processing = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'processing'").fetchone()[0]
+                logger.info(f"Метрики: В ожидании задач: {pending}, В обработке: {processing}, Очередь удалений: {len(delete_heap)}")
+            except Exception:
+                pass
+                
         STOP_EVENT.wait(60)
 
 # =====================================================================
@@ -966,8 +1053,31 @@ def handle_sigterm(signum, frame):
     with delete_condition:
         delete_condition.notify_all()
 
+def validate_settings():
+    missing = [name for name, value in (("VK_TOKEN", VK_TOKEN), ("VK_CLIENT_ID", CLIENT_ID)) if not value]
+    if missing:
+        raise RuntimeError("Не заданы обязательные переменные: " + ", ".join(missing))
+    if GROUP_ID <= 0 or ADMIN_ID <= 0:
+        raise RuntimeError("VK_GROUP_ID и ADMIN_ID должны быть положительными.")
+    if not 1 <= PORT <= 65535:
+        raise RuntimeError("PORT должен быть от 1 до 65535.")
+    parsed = urlparse(REDIRECT_URI)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError("VK_REDIRECT_URI должен быть полным HTTPS-адресом.")
+
+def acquire_lock():
+    lock_file = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "bot.lock")
+    lock_fd = open(lock_file, 'w')
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except IOError:
+        logger.critical("ОШИБКА: Другой экземпляр бота уже запущен! Остановка.")
+        sys.exit(1)
+    return lock_fd
+
 def main():
-    if not VK_TOKEN: raise RuntimeError("VK_TOKEN не задан")
+    lock_fd = acquire_lock()
+    validate_settings()
     init_db()
     
     signal.signal(signal.SIGTERM, handle_sigterm)
@@ -989,7 +1099,7 @@ def main():
             vk_session = create_vk_api()
             vk = vk_session.get_api()
             longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID, wait=25)
-            backoff = 5
+            backoff = 5 
             
             for event in longpoll.listen():
                 if STOP_EVENT.is_set(): break
