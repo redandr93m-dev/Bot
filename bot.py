@@ -56,15 +56,6 @@ PORT = int(os.environ.get("PORT", "80"))
 DB_PATH = os.environ.get("DB_PATH", "/data/bot.db" if os.path.isdir("/data") else "bot.db")
 ENCRYPTION_KEY = os.environ.get("TOKEN_ENCRYPTION_KEY", "").strip()
 
-# Сервисные токены для запасного канала проверки друзей
-SERVICE_TOKENS = [
-    os.environ.get("USER_TOKEN_1", "").strip(),
-    os.environ.get("USER_TOKEN_2", "").strip(),
-]
-SERVICE_TOKENS = [t for t in SERVICE_TOKENS if t]
-SERVICE_TOKEN_INDEX = 0
-SERVICE_TOKEN_LOCK = threading.Lock()
-
 if not ENCRYPTION_KEY:
     logger.critical("КРИТИЧЕСКАЯ ОШИБКА: Переменная TOKEN_ENCRYPTION_KEY не задана! Бот остановлен.")
     raise RuntimeError("TOKEN_ENCRYPTION_KEY is missing.")
@@ -92,126 +83,6 @@ REQUIRED_THREADS = []
 FLOOD_WINDOW = 5
 FLOOD_LIMIT = 3
 user_message_times = {}
-
-# =====================================================================
-# КЕШ РЕЗУЛЬТАТОВ ПРОВЕРОК И СПИСКА ДРУЗЕЙ
-# =====================================================================
-CHECK_CACHE_TTL_DONE = 600      # подтверждённое действие живёт в кеше 10 минут
-CHECK_CACHE_TTL_UNKNOWN = 120   # «ВК не отдаёт данные» кешируется на 2 минуты
-CHECK_CACHE_TTL_NOT_DONE = 0    # провалы не кешируем — пусть перепроверяется
-
-FRIENDS_CACHE_TTL = 600         # список друзей пользователя кешируется на 10 минут
-
-CHECK_CACHE_LOCK = threading.Lock()
-CHECK_CACHE = {}                # (chat_type, user_id, link) -> (result_name, timestamp)
-FRIENDS_CACHE = {}              # user_id -> (set_of_friend_ids, timestamp)
-
-def cache_get(chat_type, user_id, link):
-    with CHECK_CACHE_LOCK:
-        entry = CHECK_CACHE.get((chat_type, user_id, link))
-        if not entry:
-            return None
-        result_name, ts = entry
-        ttl = CHECK_CACHE_TTL_DONE if result_name == "done" else CHECK_CACHE_TTL_UNKNOWN
-        if ttl and time.time() - ts < ttl:
-            return CheckResult(result_name)
-        CHECK_CACHE.pop((chat_type, user_id, link), None)
-        return None
-
-def cache_set(chat_type, user_id, link, result):
-    if result == CheckResult.DONE:
-        ttl = CHECK_CACHE_TTL_DONE
-    elif result == CheckResult.UNKNOWN:
-        ttl = CHECK_CACHE_TTL_UNKNOWN
-    else:
-        return
-    with CHECK_CACHE_LOCK:
-        CHECK_CACHE[(chat_type, user_id, link)] = (result.value, time.time())
-        if len(CHECK_CACHE) > 5000:
-            now = time.time()
-            for key in list(CHECK_CACHE):
-                name, ts = CHECK_CACHE[key]
-                live_ttl = CHECK_CACHE_TTL_DONE if name == "done" else CHECK_CACHE_TTL_UNKNOWN
-                if now - ts >= live_ttl:
-                    CHECK_CACHE.pop(key, None)
-            if len(CHECK_CACHE) > 5000:
-                for key in list(CHECK_CACHE)[: len(CHECK_CACHE) // 2]:
-                    CHECK_CACHE.pop(key, None)
-
-def parse_friend_items(response):
-    items = (response or {}).get("items") or []
-    ids = set()
-    for item in items:
-        uid = item.get("id") if isinstance(item, dict) else item
-        if isinstance(uid, int):
-            ids.add(uid)
-    return ids
-
-def store_friends_cache(user_id, ids):
-    now = time.time()
-    with CHECK_CACHE_LOCK:
-        FRIENDS_CACHE[user_id] = (ids, now)
-        if len(FRIENDS_CACHE) > 2000:
-            for key in list(FRIENDS_CACHE)[: len(FRIENDS_CACHE) // 2]:
-                FRIENDS_CACHE.pop(key, None)
-
-def get_user_friends_set(api, user_id):
-    """Список друзей пользователя через его собственный токен. None — ВК не отдал данные."""
-    now = time.time()
-    with CHECK_CACHE_LOCK:
-        entry = FRIENDS_CACHE.get(user_id)
-        if entry and now - entry[1] < FRIENDS_CACHE_TTL:
-            return entry[0]
-
-    try:
-        # Токен принадлежит самому пользователю, поэтому user_id не передаём —
-        # ВК вернёт друзей владельца токена.
-        response = api_call(api.friends.get, count=5000, offset=0)
-    except AuthenticationRequired:
-        raise
-    except VerificationUnavailable as exc:
-        logger.warning(f"[FRIENDS] friends.get не удался для user_id={user_id}: {exc}")
-        return None
-    except Exception:
-        logger.exception(f"[FRIENDS] Неожиданная ошибка friends.get user_id={user_id}")
-        return None
-
-    ids = parse_friend_items(response)
-    store_friends_cache(user_id, ids)
-    logger.info(f"[FRIENDS] Загружено {len(ids)} друзей для user_id={user_id}")
-    return ids
-
-def get_user_friends_via_service(user_id):
-    """Запасной канал: список друзей через сервисные токены (по кругу)."""
-    if not SERVICE_TOKENS:
-        return None
-    for _ in range(len(SERVICE_TOKENS)):
-        api = get_service_api()
-        if api is None:
-            break
-        try:
-            response = api_call(api.friends.get, user_id=user_id, count=5000, offset=0)
-            ids = parse_friend_items(response)
-            store_friends_cache(user_id, ids)
-            logger.info(f"[FRIENDS] Друзья получены через сервисный токен user_id={user_id} ({len(ids)} шт.)")
-            return ids
-        except AuthenticationRequired:
-            logger.warning("[FRIENDS] Сервисный токен недействителен (ошибка авторизации)")
-            continue
-        except Exception as exc:
-            logger.warning(f"[FRIENDS] friends.get (сервисный) не удался user_id={user_id}: {exc}")
-            continue
-    return None
-
-def get_service_api():
-    """Очередной сервисный токен по кругу. None — токенов нет."""
-    global SERVICE_TOKEN_INDEX
-    if not SERVICE_TOKENS:
-        return None
-    with SERVICE_TOKEN_LOCK:
-        SERVICE_TOKEN_INDEX = (SERVICE_TOKEN_INDEX + 1) % len(SERVICE_TOKENS)
-        token = SERVICE_TOKENS[SERVICE_TOKEN_INDEX]
-    return create_vk_api(token).get_api()
 
 CHAT_NAMES = {
     "like": "Лайки 15/5 | Хаген",
@@ -255,15 +126,6 @@ last_message_ids = {}
 last_command_times = {}
 tracked_messages = {}
 http_local = threading.local()
-
-def get_link_label(chat_type):
-    return {
-        "like": "Пост",
-        "repost": "Пост",
-        "comment": "Пост/Видео",
-        "subscribe": "Группа",
-        "friend": "Профиль"
-    }.get(chat_type, "Ссылка")
 
 # =====================================================================
 # БАЗА ДАННЫХ
@@ -442,7 +304,7 @@ def deletion_loop():
         except Exception: pass
 
 def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=None, delete_after=None):
-    kwargs_base = {"peer_id": peer_id, "message": text}
+    kwargs_base = {"peer_id": peer_id, "message": text, "dont_parse_links": 1}
     if keyboard: kwargs_base["keyboard"] = keyboard.get_keyboard()
     if attachment: kwargs_base["attachment"] = attachment
 
@@ -526,7 +388,7 @@ def ask_authorization(vk, peer_id, user_id, chat_type="subscribe"):
     kb.add_openlink_button("🔐 Авторизоваться", link=get_auth_url(user_id))
 
     text = (
-        "🎉 Добро пожаловать в чат!\n\n"
+        f"🎉 [id{user_id}|Привет]! Добро пожаловать в чат!\n\n"
         "Здесь мы помогаем друг другу набирать аудиторию абсолютно бесплатно. 🤝\n\n"
         "📌 Как добавить свою ссылку?\n"
         "1️⃣ Авторизуйся в боте (1 раз).\n"
@@ -569,7 +431,8 @@ def health():
     if STOP_EVENT.is_set(): return "Stopping", 503
     if not REQUIRED_THREADS: return "Starting", 503
     if not all(thread.is_alive() for thread in REQUIRED_THREADS): return "Degraded", 503
-    try: db_exec("SELECT 1", fetch=True)
+    try:
+        db_exec("SELECT 1", fetch=True)
     except Exception: return "Database error", 503
     return "OK", 200
 
@@ -602,12 +465,6 @@ def callback():
 
     db_exec("INSERT OR REPLACE INTO user_tokens(user_id, access_token) VALUES (?, ?)", (user_id, encrypt_token(data["access_token"])))
     logger.info(f"[AUTH] Успешная авторизация user_id={user_id}")
-
-    # После успешной авторизации сбрасываем кеш проверок этого пользователя
-    with CHECK_CACHE_LOCK:
-        for key in [k for k in CHECK_CACHE if k[1] == user_id]:
-            CHECK_CACHE.pop(key, None)
-        FRIENDS_CACHE.pop(user_id, None)
 
     try:
         vk = create_vk_api().get_api()
@@ -643,17 +500,18 @@ def normalize_link(text, vk):
         return canonical
 
     if not re.fullmatch(r"[A-Za-z0-9_.]+", path): return None
+    
     resolved = api_call(vk.utils.resolveScreenName, screen_name=path)
     if resolved:
         if resolved.get("type") == "user": return f"https://vk.com/id{resolved['object_id']}"
         if resolved.get("type") in {"group", "page"}: return f"https://vk.com/club{resolved['object_id']}"
-
+    
     try:
         session = get_http_session()
         response = session.get(f"https://vk.com/{path}", allow_redirects=True, timeout=5)
         final_url = response.url
         final_path = urlparse(final_url).path.strip("/")
-
+        
         redirect_match = OBJECT_PATTERN.fullmatch(final_path)
         if redirect_match:
             kind, owner, item = redirect_match.group(1).lower(), int(redirect_match.group(2)), int(redirect_match.group(3) or 0)
@@ -661,6 +519,7 @@ def normalize_link(text, vk):
             canonical = f"https://vk.com/{kind}{owner}"
             return canonical
     except Exception: pass
+        
     return None
 
 def parse_link(link):
@@ -681,7 +540,7 @@ def link_type_description(chat_type):
     return {"like": "ссылку на запись", "repost": "ссылку на запись", "comment": "ссылку на запись или видео", "subscribe": "ссылку на сообщество", "friend": "ссылку на профиль"}.get(chat_type, "ссылку")
 
 # =====================================================================
-# ПРОВЕРКА ДЕЙСТВИЙ (с кешированием)
+# ПРОВЕРКА ДЕЙСТВИЙ
 # =====================================================================
 def comment_has_enough_words(text):
     text = re.sub(r"\[[^|]+\|([^\]]+)\]", r"\1", text or "")
@@ -713,19 +572,18 @@ def comments_contain_action(api, kind, owner, item, user_id):
         if (page + 1) * 100 >= total: return CheckResult.UNKNOWN if has_nested_replies else CheckResult.NOT_DONE
     return CheckResult.UNKNOWN
 
-def _check_action_impl(api, user_id, chat_type, target_link):
-    """Непосредственно проверка без кеша."""
+def check_action(api, user_id, chat_type, target_link):
     parsed = parse_link(target_link)
     if not parsed: return CheckResult.UNKNOWN
     kind, owner, item = parsed
-
+    
     if not link_allowed(chat_type, target_link):
         return CheckResult.UNKNOWN
 
     try:
         if chat_type == "like":
-            return CheckResult.DONE
-
+            return CheckResult.DONE 
+            
         if chat_type == "repost":
             for page in range(MAX_REPOST_PAGES):
                 try: response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
@@ -739,9 +597,9 @@ def _check_action_impl(api, user_id, chat_type, target_link):
                 if total is None: return CheckResult.UNKNOWN
                 if (page + 1) * 100 >= total: return CheckResult.NOT_DONE
             return CheckResult.UNKNOWN
-
+            
         if chat_type == "comment": return comments_contain_action(api, kind, owner, item, user_id)
-
+        
         if chat_type == "subscribe":
             try:
                 if kind not in ["club", "public"]:
@@ -752,42 +610,19 @@ def _check_action_impl(api, user_id, chat_type, target_link):
             except ApiError as e:
                 if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
                 raise
-
+                
         if chat_type == "friend":
-            # Уровень 1: список друзей через токен самого пользователя
             if owner == user_id: return CheckResult.UNKNOWN
-            friends_set = get_user_friends_set(api, user_id)
-            if friends_set is not None:
-                return CheckResult.DONE if owner in friends_set else CheckResult.NOT_DONE
-            # Уровень 2: список друзей через сервисные токены
-            friends_set = get_user_friends_via_service(user_id)
-            if friends_set is not None:
-                return CheckResult.DONE if owner in friends_set else CheckResult.NOT_DONE
-            # Уровень 3: точечная проверка через токен пользователя
             try:
                 response = api_call(api.friends.areFriends, user_ids=str(owner))
-                if response and response[0].get("friend_status") in {1, 2, 3}:
-                    return CheckResult.DONE
-                if response:
-                    return CheckResult.NOT_DONE
-            except AuthenticationRequired:
-                return CheckResult.AUTH_REQUIRED
-            except VerificationUnavailable as exc:
-                logger.warning(f"[FRIENDS] areFriends не удался user_id={user_id} target={owner}: {exc}")
-            return CheckResult.UNKNOWN
+                if not response: return CheckResult.UNKNOWN
+                return CheckResult.DONE if response[0].get("friend_status") in {1, 2, 3} else CheckResult.NOT_DONE
+            except ApiError as e:
+                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
+                raise
     except AuthenticationRequired: return CheckResult.AUTH_REQUIRED
     except VerificationUnavailable: return CheckResult.UNKNOWN
     return CheckResult.UNKNOWN
-
-def check_action(api, user_id, chat_type, target_link):
-    """Обёртка с кешем результатов."""
-    cached = cache_get(chat_type, user_id, target_link)
-    if cached is not None:
-        return cached
-
-    result = _check_action_impl(api, user_id, chat_type, target_link)
-    cache_set(chat_type, user_id, target_link, result)
-    return result
 
 # =====================================================================
 # КЛАВИАТУРЫ И ТЕКСТЫ
@@ -800,9 +635,10 @@ def get_main_keyboard():
     kb.add_button("ПРАВИЛА ЧАТА", color=VkKeyboardColor.PRIMARY, payload={"cmd": "rules"})
     return kb
 
-def get_welcome_text(chat_type):
+def get_welcome_text(chat_type, user_id):
     if chat_type == "subscribe":
         return (
+            f"👋 [id{user_id}|Привет]!\n\n"
             "🎉 Добро пожаловать в чат Подписки 15/5!\n\n"
             "Здесь мы помогаем друг другу набрать живых подписчиков в сообщества абсолютно бесплатно. 🤝\n\n"
             "📌 Как добавить свою группу?\n"
@@ -815,6 +651,7 @@ def get_welcome_text(chat_type):
 
     name = CHAT_NAMES.get(chat_type, "нашем чате")
     return (
+        f"👋 [id{user_id}|Привет]!\n\n"
         f"🚀 Добро пожаловать в {name}!\n\n"
         "Чтобы добавить свою ссылку, выполните обязательные условия.\n"
         "📜 Ознакомьтесь с правилами и отправьте ссылку!"
@@ -850,8 +687,10 @@ def get_welcome_photo(vk, chat_type):
 
     try:
         res = vk.wall.getById(posts=post_id)
-        if res and isinstance(res, list) and len(res) > 0:
-            post = res[0]
+        items = res.get("items", []) if isinstance(res, dict) else res
+        
+        if items and len(items) > 0:
+            post = items[0]
             if 'attachments' in post:
                 for att in post['attachments']:
                     if att['type'] == 'photo':
@@ -863,8 +702,7 @@ def get_welcome_photo(vk, chat_type):
     except Exception: pass
     return None
 
-# Словоформы для сообщений очереди и VIP: родительный падеж для «Очередь ...»
-# и множественное число для «Обязательные ...»
+# Словоформы для сообщений очереди и VIP
 QUEUE_PLURALS = {
     "like": ("постов", "посты"),
     "repost": ("постов", "посты"),
@@ -900,7 +738,6 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         rows = db_exec(f"SELECT id, link FROM queue_{chat_type} ORDER BY id ASC", fetch=True)
         if not rows: return reply("Очередь пуста.")
 
-        # Выводим чистые ссылки. ВК сам сделает их кликабельными!
         links_list = "\n".join([f"{r[0]}. {r[1]}" for r in rows])
         reply(f"📋 Очередь {gen_plural}:\n\n{links_list}")
     elif cmd == "/vip":
@@ -951,18 +788,18 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         conn.commit()
 
     if error:
-        send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
+        send_msg(vk, peer_id, f"❌ [id{user_id}|Вы], {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
         return False
 
     photo = get_welcome_photo(vk, chat_type)
 
     msg = (
-        f"✅ Успешно! Ваша ссылка в очереди.\n\n"
-        f"🔗 Ваша ссылка: {link}\n"
-        f"📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n"
-        f"⚠️ Не забудьте выполнить новые задания, которые будут появляться в очереди!\n"
-        f"⏳ Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} чужих публикаций."
+        f"✅ [id{user_id}|Вы], всё выполнено.\n"
+        f"✅ Ждём, через {NEW_FOREIGN_LINKS_REQUIRED} публикаций.\n"
+        f"✅ Спасибо, за Вашу активность.\n\n"
+        f"📍 Ваша позиция в очереди: {position} из {QUEUE_LIMIT}"
     )
+    
     send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
     return True
 
@@ -1008,14 +845,14 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         try:
             user_info = api_call(api.users.get, user_ids=str(user_id), fields="is_closed")
             if user_info and user_info[0].get("is_closed"):
-                send_msg(vk, peer_id, "❌ У вас закрытый профиль. Бот не сможет проверить ваши действия.", track_user_id=user_id, delete_after=MESSAGE_TTL)
+                send_msg(vk, peer_id, f"❌ [id{user_id}|Вы], у вас закрытый профиль. Бот не сможет проверить ваши действия.", track_user_id=user_id, delete_after=MESSAGE_TTL)
                 db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
                 return
         except Exception: pass
 
     time.sleep(20)
 
-    send_msg(vk, peer_id, "⏳ Начинаю проверку ваших заданий, ожидайте...", track_user_id=user_id, delete_after=30)
+    send_msg(vk, peer_id, f"⏳ [id{user_id}|Вы], начинаю проверку ваших заданий, ожидайте...", track_user_id=user_id, delete_after=30)
 
     # --- ПРОВЕРКА VIP ---
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
@@ -1040,7 +877,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             unknown_vip.append(target)
 
     if failed_vip:
-        parts = [f"❌ Вы не выполнили VIP-условия!\nПожалуйста, выполните задания и пришлите ссылку заново:\n"]
+        parts = [f"❌ [id{user_id}|Вы], Вы не выполнили VIP-условия!\nПожалуйста, выполните задания и пришлите ссылку заново:\n"]
         for i, target in enumerate(failed_vip, start=1):
             parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
@@ -1049,7 +886,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         return
 
     if unknown_vip:
-        parts = ["⚠️ ВК не отдает данные (кэш). Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
+        parts = [f"⚠️ [id{user_id}|Вы], ВК не отдает данные (кэш). Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
         for i, target in enumerate(unknown_vip, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -1075,7 +912,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             unknown_queue.append(target)
 
     if failed_queue:
-        parts = [f"❌ Вы не выполнили задания из очереди!\nВыполните их и пришлите ссылку заново:\n"]
+        parts = [f"❌ [id{user_id}|Вы], Вы не выполнили задания из очереди!\nВыполните их и пришлите ссылку заново:\n"]
         for i, target in enumerate(failed_queue, start=1):
             parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
@@ -1084,7 +921,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         return
 
     if unknown_queue:
-        parts = ["⚠️ ВК не отдает данные по очереди. Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
+        parts = [f"⚠️ [id{user_id}|Вы], ВК не отдает данные по очереди. Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
         for i, target in enumerate(unknown_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -1153,15 +990,26 @@ def process_message(vk, event):
         if lower in {"/start", "начать", "привет"}:
             clear_user_messages(vk, peer_id, user_id)
             photo = get_welcome_photo(vk, chat_type)
-            send_msg(vk, peer_id, get_welcome_text(chat_type), keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
+            send_msg(vk, peer_id, get_welcome_text(chat_type, user_id), keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
             return
 
         if command == "our_chats" or "наши чаты" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            lines = ["Наши чаты:\n"]
+            
+            msg = (
+                "💬 Наши чаты:\n\n"
+                "⚠️ Внимание! Чат находится в процессе тестирования.\n"
+                "Возможны небольшие задержки при проверке ссылок. "
+                "Спасибо за ваше терпение и понимание! ❤️\n\n"
+            )
+            
             for kind, links in CHAT_LINKS.items():
-                if links: lines.append(f"{CHAT_NAMES[kind]}:\n{links[0]}\n")
-            send_msg(vk, peer_id, "\n".join(lines), keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
+                if links: 
+                    msg += f"👉 {CHAT_NAMES[kind]}:\n{links[0]}\n\n"
+            
+            msg += f"📜 Ознакомьтесь с правилами чата или напишите админу: {ADMIN_LINK}"
+            
+            send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
             return
 
         if command == "how_it_works" or "как это работает" in lower:
@@ -1271,17 +1119,6 @@ def cleanup_memory():
             if fresh: tracked_messages[k] = fresh
             else: tracked_messages.pop(k, None)
 
-    # Чистим просроченный кеш проверок и списков друзей
-    now = time.time()
-    with CHECK_CACHE_LOCK:
-        for k, (name, ts) in list(CHECK_CACHE.items()):
-            live_ttl = CHECK_CACHE_TTL_DONE if name == "done" else CHECK_CACHE_TTL_UNKNOWN
-            if not live_ttl or now - ts >= live_ttl:
-                CHECK_CACHE.pop(k, None)
-        for uid, (ids, ts) in list(FRIENDS_CACHE.items()):
-            if now - ts >= FRIENDS_CACHE_TTL:
-                FRIENDS_CACHE.pop(uid, None)
-
 def cleanup_database():
     now = int(time.time())
     with database(write=True) as conn:
@@ -1334,24 +1171,6 @@ def handle_sigterm(signum, frame):
     with delete_condition:
         delete_condition.notify_all()
 
-def validate_service_tokens():
-    """Проверяем сервисные токены живым запросом и логируем результат."""
-    if not SERVICE_TOKENS:
-        logger.warning("[SERVICE] Сервисные токены не заданы (USER_TOKEN_1/USER_TOKEN_2). Запасной канал проверки друзей отключен.")
-        return
-    working = 0
-    for i, token in enumerate(SERVICE_TOKENS, start=1):
-        try:
-            api = create_vk_api(token).get_api()
-            info = api_call(api.users.get, user_ids="")
-            if info:
-                working += 1
-            else:
-                logger.warning(f"[SERVICE] Сервисный токен {i} вернул пустой ответ")
-        except Exception as exc:
-            logger.warning(f"[SERVICE] Сервисный токен {i} недействителен: {exc}")
-    logger.info(f"[SERVICE] Инициализировано сервисных токенов: {working} из {len(SERVICE_TOKENS)}")
-
 def validate_settings():
     missing = [name for name, value in (("VK_TOKEN", VK_TOKEN), ("VK_CLIENT_ID", CLIENT_ID)) if not value]
     if missing: raise RuntimeError("Не заданы обязательные переменные: " + ", ".join(missing))
@@ -1363,7 +1182,6 @@ def validate_settings():
 def main():
     validate_settings()
     init_db()
-    validate_service_tokens()
 
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
@@ -1376,7 +1194,7 @@ def main():
 
     for t in REQUIRED_THREADS: t.start()
 
-    logger.info("Бот успешно запущен (версия: кеш друзей v3)")
+    logger.info("Бот успешно запущен")
 
     backoff = 5
     while not STOP_EVENT.is_set():
