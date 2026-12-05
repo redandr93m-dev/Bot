@@ -127,6 +127,16 @@ last_command_times = {}
 tracked_messages = {}
 http_local = threading.local()
 
+# Вспомогательная функция для красивых названий в зависимости от чата
+def get_link_label(chat_type):
+    return {
+        "like": "Пост",
+        "repost": "Пост",
+        "comment": "Пост/Видео",
+        "subscribe": "Группа",
+        "friend": "Профиль"
+    }.get(chat_type, "Ссылка")
+
 # =====================================================================
 # БАЗА ДАННЫХ
 # =====================================================================
@@ -304,7 +314,8 @@ def deletion_loop():
         except Exception: pass
 
 def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=None, delete_after=None):
-    kwargs_base = {"peer_id": peer_id, "message": text, "dont_parse_links": 1}
+    # Убрали dont_parse_links, чтобы все ссылки в тексте кликались автоматически
+    kwargs_base = {"peer_id": peer_id, "message": text}
     if keyboard: kwargs_base["keyboard"] = keyboard.get_keyboard()
     if attachment: kwargs_base["attachment"] = attachment
 
@@ -388,16 +399,16 @@ def ask_authorization(vk, peer_id, user_id, chat_type="subscribe"):
     kb.add_openlink_button("🔐 Авторизоваться", link=get_auth_url(user_id))
     
     text = (
-        "🎉 **Добро пожаловать в чат «Подписки 15/5»!**\n\n"
-        "Здесь мы помогаем друг другу набрать живых подписчиков в сообщества абсолютно бесплатно. 🤝\n\n"
-        "📌 **Как добавить свою группу?**\n"
+        "🎉 Добро пожаловать в чат!\n\n"
+        "Здесь мы помогаем друг другу набирать аудиторию абсолютно бесплатно. 🤝\n\n"
+        "📌 Как добавить свою ссылку?\n"
         "1️⃣ Авторизуйся в боте (1 раз).\n"
-        "2️⃣ Подпишись на все **VIP-сообщества** (они обязательны).\n"
-        "3️⃣ Подпишись на **15 последних групп** из очереди.\n"
-        "4️⃣ Отправь боту ссылку на **свою группу**.\n\n"
-        "🛡 **Зачем нужна авторизация?**\n"
-        "Чтобы я мог честно проверить, подписался ли ты на другие группы.\n\n"
-        "👇 **Нажми кнопку ниже, разреши доступ и пришли свою ссылку еще раз!**"
+        "2️⃣ Подпишись на все VIP-сообщества/профили (они обязательны).\n"
+        "3️⃣ Выполни 15 последних заданий из очереди.\n"
+        "4️⃣ Отправь боту ссылку на свой объект.\n\n"
+        "🛡 Зачем нужна авторизация?\n"
+        "Чтобы я мог честно проверить, выполнил ли ты условия.\n\n"
+        "👇 Нажми кнопку ниже, разреши доступ и пришли свою ссылку еще раз!"
     )
     
     photo = get_welcome_photo(vk, chat_type)
@@ -466,7 +477,7 @@ def callback():
     logger.info(f"[AUTH] Успешная авторизация user_id={user_id}")
     try:
         vk = create_vk_api().get_api()
-        send_msg(vk, user_id, "✅ Авторизация успешна!\n\nПришлите вашу ссылку еще раз.")
+        send_msg(vk, user_id, "✅ Авторизация успешна! Пришлите вашу ссылку еще раз.")
     except Exception: pass
     return "Авторизация прошла успешно. Вернитесь в VK."
 
@@ -578,7 +589,6 @@ def check_action(api, user_id, chat_type, target_link):
 
     try:
         if chat_type == "like":
-            # Временно отключено
             return CheckResult.DONE 
             
         if chat_type == "repost":
@@ -635,19 +645,19 @@ def get_main_keyboard():
 def get_welcome_text(chat_type):
     if chat_type == "subscribe":
         return (
-            "🎉 **Добро пожаловать в чат «Подписки 15/5»!**\n\n"
+            "🎉 Добро пожаловать в чат Подписки 15/5!\n\n"
             "Здесь мы помогаем друг другу набрать живых подписчиков в сообщества абсолютно бесплатно. 🤝\n\n"
-            "📌 **Как добавить свою группу?**\n"
+            "📌 Как добавить свою группу?\n"
             "1️⃣ Авторизуйся в боте (1 раз).\n"
-            "2️⃣ Подпишись на все **VIP-сообщества** (они обязательны).\n"
-            "3️⃣ Подпишись на **15 последних групп** из очереди.\n"
-            "4️⃣ Отправь боту ссылку на **свою группу**.\n\n"
+            "2️⃣ Подпишись на все VIP-сообщества (они обязательны).\n"
+            "3️⃣ Подпишись на 15 последних групп из очереди.\n"
+            "4️⃣ Отправь боту ссылку на свою группу.\n\n"
             "👇 Нажми на кнопку ниже, чтобы посмотреть очередь или правила."
         )
     
     name = CHAT_NAMES.get(chat_type, "нашем чате")
     return (
-        f"🚀 **Добро пожаловать в {name}!**\n\n"
+        f"🚀 Добро пожаловать в {name}!\n\n"
         "Чтобы добавить свою ссылку, выполните обязательные условия.\n"
         "📜 Ознакомьтесь с правилами и отправьте ссылку!"
     )
@@ -657,12 +667,12 @@ def get_how_it_works_text():
 
 def rules_text():
     return (
-        "📜 **ПРАВИЛА ЧАТА ПОДПИСОК**\n\n"
-        "1. 🛡 **Авторизация:** Нажми кнопку «Авторизоваться», чтобы бот мог проверить твои подписки.\n"
-        "2. 💎 **VIP-условия:** Подпишись на сообщества от админа (без этого ссылка не пройдет).\n"
-        "3. 📋 **Очередь:** Выполни подписки на 15 последних групп из очереди.\n"
-        "4. ⏳ **Лимиты:** Следующую ссылку можно добавить только после 5 новых чужих ссылок.\n"
-        "5. 🚫 **Запрещено:** Отписываться от участников (это бан) и присылать ссылки на посты (только на группы!).\n\n"
+        "📜 ПРАВИЛА ЧАТА\n\n"
+        "1. 🛡 Авторизация: Нажми кнопку «Авторизоваться», чтобы бот мог проверить твои действия.\n"
+        "2. 💎 VIP-условия: Выполни задания от админа (без этого ссылка не пройдет).\n"
+        "3. 📋 Очередь: Выполни 15 последних заданий из очереди.\n"
+        "4. ⏳ Лимиты: Следующую ссылку можно добавить только после 5 новых чужих ссылок.\n"
+        "5. 🚫 Запрещено: Отписываться от участников (это бан) и присылать неверные ссылки.\n\n"
         f"👑 По всем вопросам и VIP: [id{ADMIN_ID}|Написать админу]"
     )
 
@@ -701,6 +711,8 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     
     def reply(msg): send_msg(vk, peer_id, msg, track_user_id=user_id, delete_after=30)
 
+    label = get_link_label(chat_type)
+
     if cmd == "/addvip" and len(parts) >= 2:
         raw_link = parts[1]
         link = normalize_link(raw_link, vk)
@@ -719,14 +731,17 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         if chat_type not in CHAT_TYPES: return reply("Только в чатах.")
         rows = db_exec(f"SELECT id, link FROM queue_{chat_type} ORDER BY id ASC", fetch=True)
         if not rows: return reply("Очередь пуста.")
-        links_list = "\n".join([f"{r[0]}. [Группа|{r[1]}]" for r in rows])
-        reply(f"📋 **Очередь подписок:**\n\n{links_list}")
+        
+        # Правильный синтаксис ссылок: [URL|Текст]
+        links_list = "\n".join([f"{r[0]}. [{r[1]}|{label}]" for r in rows])
+        reply(f"📋 Очередь {label.lower()}ов:\n\n{links_list}")
     elif cmd == "/vip":
         if chat_type not in CHAT_TYPES: return reply("Только в чатах.")
         rows = db_exec(f"SELECT id, link FROM vip_{chat_type} ORDER BY id ASC", fetch=True)
         if not rows: return reply("VIP пуст.")
-        links_list = "\n".join([f"💎 [VIP-группа|{r[1]}]" for r in rows])
-        reply(f"**Обязательные подписки:**\n\n{links_list}")
+        
+        links_list = "\n".join([f"💎 [{r[1]}|VIP {label}]" for r in rows])
+        reply(f"Обязательные {label.lower()}ы:\n\n{links_list}")
     elif cmd == "/del":
         if len(parts) != 2: return reply("Формат: /del ID")
         db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (int(parts[1]),))
@@ -769,11 +784,11 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
     photo = get_welcome_photo(vk, chat_type)
 
     msg = (
-        f"✅ **Успешно! Ваша группа в очереди.**\n\n"
-        f"🔗 **Ваша ссылка:** {link}\n"
-        f"📍 **Ваша позиция:** {position} из {QUEUE_LIMIT}\n\n"
-        f"⚠️ *Не забудьте подписаться на новые группы, которые будут появляться в очереди!*\n"
-        f"⏳ *Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} чужих публикаций.*"
+        f"✅ Успешно! Ваша ссылка в очереди.\n\n"
+        f"🔗 Ваша ссылка: {link}\n"
+        f"📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n"
+        f"⚠️ Не забудьте выполнить новые задания, которые будут появляться в очереди!\n"
+        f"⏳ Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} чужих публикаций."
     )
     send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
     return True
@@ -825,10 +840,11 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
                 return
         except Exception: pass
 
-    time.sleep(20) # Даем ВК обновить кэш
+    time.sleep(20) 
 
-    # Отправляем короткий статус вместо огромного приветствия
-    send_msg(vk, peer_id, "⏳ Начинаю проверку ваших подписок, ожидайте...", track_user_id=user_id, delete_after=30)
+    send_msg(vk, peer_id, "⏳ Начинаю проверку ваших заданий, ожидайте...", track_user_id=user_id, delete_after=30)
+
+    label = get_link_label(chat_type)
 
     # --- ПРОВЕРКА VIP ---
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
@@ -853,16 +869,16 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             unknown_vip.append(target)
 
     if failed_vip:
-        parts = ["❌ **Вы не выполнили VIP-условия!**\nПожалуйста, подпишитесь на эти сообщества и пришлите ссылку заново:\n"]
+        parts = [f"❌ Вы не выполнили VIP-условия!\nПожалуйста, выполните задания и пришлите ссылку заново:\n"]
         for i, target in enumerate(failed_vip, start=1): 
-            parts.append(f"{i}. [👉 Подписаться|{target}]") 
+            parts.append(f"{i}. [{target}|👉 Перейти]") 
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
         return
         
     if unknown_vip:
-        parts = ["⚠️ ВК не отдает данные о подписках (кэш). Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
+        parts = ["⚠️ ВК не отдает данные (кэш). Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
         for i, target in enumerate(unknown_vip, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -888,16 +904,16 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             unknown_queue.append(target)
 
     if failed_queue:
-        parts = ["❌ **Вы не подписались на сообщества из очереди!**\nВыполните задания и пришлите ссылку заново:\n"]
+        parts = [f"❌ Вы не выполнили задания из очереди!\nВыполните их и пришлите ссылку заново:\n"]
         for i, target in enumerate(failed_queue, start=1): 
-            parts.append(f"{i}. [👉 Подписаться|{target}]")
+            parts.append(f"{i}. [{target}|👉 Перейти]")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
         return
         
     if unknown_queue:
-        parts = ["⚠️ ВК не отдает данные о подписках в очереди. Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
+        parts = ["⚠️ ВК не отдает данные по очереди. Пожалуйста, подождите 2-3 минуты и пришлите ссылку снова. Не удалось проверить:"]
         for i, target in enumerate(unknown_queue, start=1): parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
@@ -931,7 +947,6 @@ def process_message(vk, event):
         message = event.obj.message
         if message.get("out"): return
         
-        # [FIX] Игнорируем системные сообщения (вход/выход участников)
         if message.get("action"): return
         
         peer_id, user_id = message["peer_id"], message["from_id"]
@@ -983,11 +998,10 @@ def process_message(vk, event):
             send_msg(vk, peer_id, get_how_it_works_text(), keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
             return
 
-        # [FIX] Красивое меню услуг
         if command == "vip_info" or "заказать vip" in lower:
             clear_user_messages(vk, peer_id, user_id)
             text = (
-                "⬇️ **У нас можно заказать** ⬇️\n\n"
+                "⬇️ У нас можно заказать ⬇️\n\n"
                 "📈 Продвижение страницы/сообщества.\n"
                 "👥 Друзей на вашу страницу.\n"
                 "🟨 Чат под ключ, как у нас.\n"
