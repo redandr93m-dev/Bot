@@ -1,5 +1,4 @@
 import base64
-import fcntl
 import hashlib
 import heapq
 import itertools
@@ -80,7 +79,6 @@ API_MIN_INTERVAL = 0.4
 
 STOP_EVENT = threading.Event()
 REQUIRED_THREADS = []
-LOG_ERROR_COUNTER = {}
 
 FLOOD_WINDOW = 5
 FLOOD_LIMIT = 3
@@ -512,7 +510,6 @@ def link_allowed(chat_type, link):
     if not parsed: return False
     kind, owner, item = parsed
     if kind == "id" and owner <= 0: return False
-    # Для чата подписок разрешаем club и public, и если вдруг кинули ссылку на юзера (для друга)
     allowed = {"like": {"wall"}, "repost": {"wall"}, "comment": {"wall", "video", "clip"}, "subscribe": {"club", "public", "id"}, "friend": {"id"}}
     return kind in allowed.get(chat_type, set())
 
@@ -562,14 +559,18 @@ def check_action(api, user_id, chat_type, target_link):
 
     try:
         if chat_type == "like":
-            if kind == "wall":
-                try:
-                    response = api_call(api.likes.isLiked, type="post", owner_id=owner, item_id=item, user_id=user_id)
-                    return CheckResult.DONE if response.get("liked") == 1 else CheckResult.NOT_DONE
-                except ApiError as e:
-                    if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
-                    raise
-            else: return CheckResult.DONE # Для клипов/видео пропускаем
+            # Временно отключено из-за ограничений VK ID. 
+            # Если нужен донорский токен, раскомментируйте блок.
+            return CheckResult.DONE 
+            # if kind == "wall":
+            #     try:
+            #         response = api_call(api.likes.isLiked, type="post", owner_id=owner, item_id=item, user_id=user_id)
+            #         return CheckResult.DONE if response.get("liked") == 1 else CheckResult.NOT_DONE
+            #     except ApiError as e:
+            #         if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
+            #         raise
+            # else: return CheckResult.DONE
+            
         if chat_type == "repost":
             for page in range(MAX_REPOST_PAGES):
                 try: response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
@@ -583,7 +584,9 @@ def check_action(api, user_id, chat_type, target_link):
                 if total is None: return CheckResult.UNKNOWN
                 if (page + 1) * 100 >= total: return CheckResult.NOT_DONE
             return CheckResult.UNKNOWN
+            
         if chat_type == "comment": return comments_contain_action(api, kind, owner, item, user_id)
+        
         if chat_type == "subscribe":
             try:
                 if kind not in ["club", "public"]:
@@ -594,6 +597,7 @@ def check_action(api, user_id, chat_type, target_link):
             except ApiError as e:
                 if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
                 raise
+                
         if chat_type == "friend":
             if owner == user_id: return CheckResult.UNKNOWN
             try:
@@ -612,8 +616,10 @@ def check_action(api, user_id, chat_type, target_link):
 # =====================================================================
 def get_main_keyboard():
     kb = VkKeyboard(one_time=False)
-    kb.add_button("Наши чаты", color=VkKeyboardColor.PRIMARY)
-    kb.add_button("Правила чата", color=VkKeyboardColor.SECONDARY)
+    kb.add_button("⭐ ЗАКАЗАТЬ ВИП ⭐", color=VkKeyboardColor.POSITIVE, payload={"cmd": "vip_info"})
+    kb.add_line()
+    kb.add_button("НАШИ ЧАТЫ", color=VkKeyboardColor.PRIMARY, payload={"cmd": "our_chats"})
+    kb.add_button("ПРАВИЛА ЧАТА", color=VkKeyboardColor.PRIMARY, payload={"cmd": "rules"})
     return kb
 
 def get_welcome_text(chat_type):
@@ -728,8 +734,16 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
         return False
 
-    msg = f"✅ Успешно!\nВаша ссылка добавлена в очередь.\n\n🔗 Ссылка: {link}\n📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n⏳ *Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} новых чужих публикаций.*"
-    send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), track_user_id=user_id)
+    photo = get_welcome_photo(vk, chat_type)
+
+    msg = (
+        f"✅ Успешно!\n"
+        f"Ваша ссылка добавлена в очередь.\n\n"
+        f"🔗 Ссылка: {link}\n"
+        f"📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n"
+        f"⏳ *Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} новых чужих публикаций.*"
+    )
+    send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
     return True
 
 def enqueue_task(user_id, peer_id, chat_type, link):
@@ -781,6 +795,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
     time.sleep(20) # Даем ВК обновить кэш
 
+    photo = get_welcome_photo(vk, chat_type)
+    send_msg(vk, peer_id, get_welcome_text(chat_type), keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id, delete_after=MESSAGE_TTL)
+
     # --- ПРОВЕРКА VIP ---
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
     failed_vip = []
@@ -788,6 +805,10 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
     
     for row in vip_rows:
         target = row[0]
+        
+        if chat_type in {"like", "repost"}:
+            continue
+            
         result = check_action(api, user_id, chat_type, target)
         
         if result == CheckResult.AUTH_REQUIRED:
@@ -885,7 +906,6 @@ def process_message(vk, event):
         message_id = cmid or message.get("id")
         now = time.time()
 
-        # Защита от флуда (только для обычных юзеров)
         if not is_admin(user_id):
             with STATE_LOCK:
                 times = user_message_times.get(user_id, [])
@@ -917,25 +937,24 @@ def process_message(vk, event):
             lines = ["Наши чаты:\n"]
             for kind, links in CHAT_LINKS.items():
                 if links: lines.append(f"{CHAT_NAMES[kind]}:\n{links[0]}\n")
-            send_msg(vk, peer_id, "\n".join(lines), track_user_id=user_id, delete_after=300)
+            send_msg(vk, peer_id, "\n".join(lines), keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
             return
 
         if command == "how_it_works" or "как это работает" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, get_how_it_works_text(), track_user_id=user_id, delete_after=300)
+            send_msg(vk, peer_id, get_how_it_works_text(), keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
             return
 
         if command == "vip_info" or "заказать vip" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, f"Для покупки VIP напишите администратору:\n{ADMIN_LINK}", track_user_id=user_id, delete_after=300)
+            send_msg(vk, peer_id, f"Для покупки VIP напишите администратору:\n{ADMIN_LINK}", keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
             return
 
         if command == "rules" or "правила чата" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, rules_text(), track_user_id=user_id, delete_after=300)
+            send_msg(vk, peer_id, rules_text(), keyboard=get_main_keyboard(), track_user_id=user_id, delete_after=300)
             return
 
-        # Админ-команды (скрываем сообщения)
         if text.startswith("/") and is_admin(user_id):
             if cmid: schedule_delete(peer_id, cmid, 0)
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
