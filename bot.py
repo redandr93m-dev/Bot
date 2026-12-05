@@ -56,6 +56,15 @@ PORT = int(os.environ.get("PORT", "80"))
 DB_PATH = os.environ.get("DB_PATH", "/data/bot.db" if os.path.isdir("/data") else "bot.db")
 ENCRYPTION_KEY = os.environ.get("TOKEN_ENCRYPTION_KEY", "").strip()
 
+# Сервисные токены для запасного канала проверки друзей
+SERVICE_TOKENS = [
+    os.environ.get("USER_TOKEN_1", "").strip(),
+    os.environ.get("USER_TOKEN_2", "").strip(),
+]
+SERVICE_TOKENS = [t for t in SERVICE_TOKENS if t]
+SERVICE_TOKEN_INDEX = 0
+SERVICE_TOKEN_LOCK = threading.Lock()
+
 if not ENCRYPTION_KEY:
     logger.critical("КРИТИЧЕСКАЯ ОШИБКА: Переменная TOKEN_ENCRYPTION_KEY не задана! Бот остановлен.")
     raise RuntimeError("TOKEN_ENCRYPTION_KEY is missing.")
@@ -129,8 +138,25 @@ def cache_set(chat_type, user_id, link, result):
                 for key in list(CHECK_CACHE)[: len(CHECK_CACHE) // 2]:
                     CHECK_CACHE.pop(key, None)
 
+def parse_friend_items(response):
+    items = (response or {}).get("items") or []
+    ids = set()
+    for item in items:
+        uid = item.get("id") if isinstance(item, dict) else item
+        if isinstance(uid, int):
+            ids.add(uid)
+    return ids
+
+def store_friends_cache(user_id, ids):
+    now = time.time()
+    with CHECK_CACHE_LOCK:
+        FRIENDS_CACHE[user_id] = (ids, now)
+        if len(FRIENDS_CACHE) > 2000:
+            for key in list(FRIENDS_CACHE)[: len(FRIENDS_CACHE) // 2]:
+                FRIENDS_CACHE.pop(key, None)
+
 def get_user_friends_set(api, user_id):
-    """Список друзей пользователя с кешем. None — ВК не отдал данные."""
+    """Список друзей пользователя через его собственный токен. None — ВК не отдал данные."""
     now = time.time()
     with CHECK_CACHE_LOCK:
         entry = FRIENDS_CACHE.get(user_id)
@@ -150,20 +176,42 @@ def get_user_friends_set(api, user_id):
         logger.exception(f"[FRIENDS] Неожиданная ошибка friends.get user_id={user_id}")
         return None
 
-    items = (response or {}).get("items") or []
-    ids = set()
-    for item in items:
-        uid = item.get("id") if isinstance(item, dict) else item
-        if isinstance(uid, int):
-            ids.add(uid)
-
-    with CHECK_CACHE_LOCK:
-        FRIENDS_CACHE[user_id] = (ids, now)
-        if len(FRIENDS_CACHE) > 2000:
-            for key in list(FRIENDS_CACHE)[: len(FRIENDS_CACHE) // 2]:
-                FRIENDS_CACHE.pop(key, None)
+    ids = parse_friend_items(response)
+    store_friends_cache(user_id, ids)
     logger.info(f"[FRIENDS] Загружено {len(ids)} друзей для user_id={user_id}")
     return ids
+
+def get_user_friends_via_service(user_id):
+    """Запасной канал: список друзей через сервисные токены (по кругу)."""
+    if not SERVICE_TOKENS:
+        return None
+    for _ in range(len(SERVICE_TOKENS)):
+        api = get_service_api()
+        if api is None:
+            break
+        try:
+            response = api_call(api.friends.get, user_id=user_id, count=5000, offset=0)
+            ids = parse_friend_items(response)
+            store_friends_cache(user_id, ids)
+            logger.info(f"[FRIENDS] Друзья получены через сервисный токен user_id={user_id} ({len(ids)} шт.)")
+            return ids
+        except AuthenticationRequired:
+            logger.warning("[FRIENDS] Сервисный токен недействителен (ошибка авторизации)")
+            continue
+        except Exception as exc:
+            logger.warning(f"[FRIENDS] friends.get (сервисный) не удался user_id={user_id}: {exc}")
+            continue
+    return None
+
+def get_service_api():
+    """Очередной сервисный токен по кругу. None — токенов нет."""
+    global SERVICE_TOKEN_INDEX
+    if not SERVICE_TOKENS:
+        return None
+    with SERVICE_TOKEN_LOCK:
+        SERVICE_TOKEN_INDEX = (SERVICE_TOKEN_INDEX + 1) % len(SERVICE_TOKENS)
+        token = SERVICE_TOKENS[SERVICE_TOKEN_INDEX]
+    return create_vk_api(token).get_api()
 
 CHAT_NAMES = {
     "like": "Лайки 15/5 | Хаген",
@@ -706,11 +754,16 @@ def _check_action_impl(api, user_id, chat_type, target_link):
                 raise
 
         if chat_type == "friend":
+            # Уровень 1: список друзей через токен самого пользователя
             if owner == user_id: return CheckResult.UNKNOWN
             friends_set = get_user_friends_set(api, user_id)
             if friends_set is not None:
                 return CheckResult.DONE if owner in friends_set else CheckResult.NOT_DONE
-            # Запасной путь: точечная проверка, если список друзей не получили
+            # Уровень 2: список друзей через сервисные токены
+            friends_set = get_user_friends_via_service(user_id)
+            if friends_set is not None:
+                return CheckResult.DONE if owner in friends_set else CheckResult.NOT_DONE
+            # Уровень 3: точечная проверка через токен пользователя
             try:
                 response = api_call(api.friends.areFriends, user_ids=str(owner))
                 if response and response[0].get("friend_status") in {1, 2, 3}:
@@ -1281,6 +1334,24 @@ def handle_sigterm(signum, frame):
     with delete_condition:
         delete_condition.notify_all()
 
+def validate_service_tokens():
+    """Проверяем сервисные токены живым запросом и логируем результат."""
+    if not SERVICE_TOKENS:
+        logger.warning("[SERVICE] Сервисные токены не заданы (USER_TOKEN_1/USER_TOKEN_2). Запасной канал проверки друзей отключен.")
+        return
+    working = 0
+    for i, token in enumerate(SERVICE_TOKENS, start=1):
+        try:
+            api = create_vk_api(token).get_api()
+            info = api_call(api.users.get, user_ids="")
+            if info:
+                working += 1
+            else:
+                logger.warning(f"[SERVICE] Сервисный токен {i} вернул пустой ответ")
+        except Exception as exc:
+            logger.warning(f"[SERVICE] Сервисный токен {i} недействителен: {exc}")
+    logger.info(f"[SERVICE] Инициализировано сервисных токенов: {working} из {len(SERVICE_TOKENS)}")
+
 def validate_settings():
     missing = [name for name, value in (("VK_TOKEN", VK_TOKEN), ("VK_CLIENT_ID", CLIENT_ID)) if not value]
     if missing: raise RuntimeError("Не заданы обязательные переменные: " + ", ".join(missing))
@@ -1292,6 +1363,7 @@ def validate_settings():
 def main():
     validate_settings()
     init_db()
+    validate_service_tokens()
 
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
@@ -1304,7 +1376,7 @@ def main():
 
     for t in REQUIRED_THREADS: t.start()
 
-    logger.info("Бот успешно запущен (версия: кеш друзей v2)")
+    logger.info("Бот успешно запущен (версия: кеш друзей v3)")
 
     backoff = 5
     while not STOP_EVENT.is_set():
