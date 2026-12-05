@@ -669,17 +669,35 @@ def get_welcome_photo(vk, chat_type):
 def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     parts = text.split()
     cmd = parts[0].lower()
+    
+    # [FIX] Ответы админа удаляются через 5 минут, чтобы не мусорить
+    def reply(msg): send_msg(vk, peer_id, msg, track_user_id=user_id, delete_after=300)
+
     if cmd == "/addvip" and len(parts) >= 2:
         link = parts[1]
         if "clip" in link:
-            send_msg(vk, peer_id, "⚠️ Внимание! ВК не позволяет проверять лайки на клипы. Рекомендую использовать ссылки на посты (wall).")
+            reply("⚠️ Внимание! ВК не позволяет проверять лайки на клипы. Рекомендую использовать ссылки на посты (wall).")
         days = int(parts[2]) if len(parts) > 2 else 0
         expires = int(time.time()) + (days * 86400) if days > 0 else 0
         db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
-        send_msg(vk, peer_id, f"✅ VIP добавлен: {link} (на {days} дн.)")
+        reply(f"✅ VIP добавлен: {link} (на {days} дн.)")
     elif cmd == "/clearvip":
         db_exec(f"DELETE FROM vip_{chat_type}")
-        send_msg(vk, peer_id, "🧹 Все VIP удалены.")
+        reply("🧹 Все VIP удалены.")
+    elif cmd == "/queue":
+        if chat_type not in CHAT_TYPES: return reply("Только в чатах.")
+        rows = db_exec(f"SELECT id, link FROM queue_{chat_type} ORDER BY id ASC", fetch=True)
+        if not rows: return reply("Очередь пуста.")
+        reply("\n".join(f"{r[0]}. {r[1]}" for r in rows))
+    elif cmd == "/vip":
+        if chat_type not in CHAT_TYPES: return reply("Только в чатах.")
+        rows = db_exec(f"SELECT id, link FROM vip_{chat_type} ORDER BY id ASC", fetch=True)
+        if not rows: return reply("VIP пуст.")
+        reply("\n".join(f"{r[0]}. {r[1]}" for r in rows))
+    elif cmd == "/del":
+        if len(parts) != 2: return reply("Формат: /del ID")
+        db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (int(parts[1]),))
+        reply("Удалено из очереди.")
 
 # =====================================================================
 # ОЧЕРЕДЬ И ВОРКЕРЫ
@@ -876,14 +894,23 @@ def process_message(vk, event):
 
         if command == "rules" or "правила чата" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, rules_text(), track_user_id=user_id)
+            send_msg(vk, peer_id, rules_text(), track_user_id=user_id, delete_after=MESSAGE_TTL) # [FIX] Добавлено удаление
             return
 
+        # [FIX] Сначала обрабатываем команды админа (работает и в ЛС, и в чатах)
         if text.startswith("/") and is_admin(user_id):
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        if chat_type == "private": return
+        # [FIX] Обработка ЛС: бот отвечает только на кнопку "Наши чаты"
+        if chat_type == "private":
+            if command == "our_chats" or "наши чаты" in lower:
+                clear_user_messages(vk, peer_id, user_id)
+                lines = ["Наши чаты:\n"]
+                for kind, links in CHAT_LINKS.items():
+                    if links: lines.append(f"{CHAT_NAMES[kind]}:\n{links[0]}\n")
+                send_msg(vk, peer_id, "\n".join(lines), track_user_id=user_id, delete_after=MESSAGE_TTL)
+            return
 
         if not LINK_PATTERN.search(text):
             send_msg(vk, peer_id, "Пожалуйста, отправьте ссылку.", track_user_id=user_id, delete_after=30)
