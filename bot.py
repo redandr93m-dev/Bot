@@ -502,10 +502,31 @@ def normalize_link(text, vk):
         return canonical
 
     if not re.fullmatch(r"[A-Za-z0-9_.]+", path): return None
+    
+    # Пытаемся распознать через API
     resolved = api_call(vk.utils.resolveScreenName, screen_name=path)
-    if not resolved: return None
-    if resolved.get("type") == "user": return f"https://vk.com/id{resolved['object_id']}"
-    if resolved.get("type") in {"group", "page"}: return f"https://vk.com/club{resolved['object_id']}"
+    if resolved:
+        if resolved.get("type") == "user": return f"https://vk.com/id{resolved['object_id']}"
+        if resolved.get("type") in {"group", "page"}: return f"https://vk.com/club{resolved['object_id']}"
+    
+    # [FIX] Если API не смог, делаем HTTP-запрос для коротких ссылок
+    try:
+        logger.info(f"[HTTP_RESOLVE] Попытка разрешить короткую ссылку: {path}")
+        session = get_http_session()
+        response = session.get(f"https://vk.com/{path}", allow_redirects=True, timeout=5)
+        final_url = response.url
+        final_path = urlparse(final_url).path.strip("/")
+        
+        redirect_match = OBJECT_PATTERN.fullmatch(final_path)
+        if redirect_match:
+            kind, owner, item = redirect_match.group(1).lower(), int(redirect_match.group(2)), int(redirect_match.group(3) or 0)
+            if kind in {"club", "public", "id"} and owner <= 0: return None
+            canonical = f"https://vk.com/{kind}{owner}"
+            logger.info(f"[HTTP_RESOLVE] Успешно: {path} -> {canonical}")
+            return canonical
+    except Exception as e:
+        logger.warning(f"[HTTP_RESOLVE] Ошибка при разрешении {path}: {e}")
+        
     return None
 
 def parse_link(link):
@@ -591,13 +612,11 @@ def check_action(api, user_id, chat_type, target_link):
         if chat_type == "comment": return comments_contain_action(api, kind, owner, item, user_id)
         if chat_type == "subscribe":
             try:
-                # Если ссылка короткая, получаем ID группы
                 if kind not in ["club", "public"]:
                     resolved = api_call(api.utils.resolveScreenName, screen_name=target_link.split("/")[-1])
                     if resolved and resolved.get("type") == "group":
                         owner = resolved["object_id"]
                 
-                # Проверяем подписку по ID
                 response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
                 return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
             except ApiError as e:
@@ -788,7 +807,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
         db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
         return
 
-    # Если всё ок, добавляем в очередь
     add_to_queue(vk, peer_id, chat_type, user_id, link)
     db_exec("UPDATE task_queue SET status = 'done' WHERE id = ?", (task_id,))
 
