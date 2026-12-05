@@ -130,7 +130,7 @@ def cache_set(chat_type, user_id, link, result):
                     CHECK_CACHE.pop(key, None)
 
 def get_user_friends_set(api, user_id):
-    """Возвращает множество id друзей пользователя (кешируется). None — если ВК не отдал данные."""
+    """Список друзей пользователя с кешем. None — ВК не отдал данные."""
     now = time.time()
     with CHECK_CACHE_LOCK:
         entry = FRIENDS_CACHE.get(user_id)
@@ -138,10 +138,16 @@ def get_user_friends_set(api, user_id):
             return entry[0]
 
     try:
-        response = api_call(api.friends.get, user_id=user_id, count=5000, offset=0)
+        # Токен принадлежит самому пользователю, поэтому user_id не передаём —
+        # ВК вернёт друзей владельца токена.
+        response = api_call(api.friends.get, count=5000, offset=0)
     except AuthenticationRequired:
         raise
+    except VerificationUnavailable as exc:
+        logger.warning(f"[FRIENDS] friends.get не удался для user_id={user_id}: {exc}")
+        return None
     except Exception:
+        logger.exception(f"[FRIENDS] Неожиданная ошибка friends.get user_id={user_id}")
         return None
 
     items = (response or {}).get("items") or []
@@ -156,6 +162,7 @@ def get_user_friends_set(api, user_id):
         if len(FRIENDS_CACHE) > 2000:
             for key in list(FRIENDS_CACHE)[: len(FRIENDS_CACHE) // 2]:
                 FRIENDS_CACHE.pop(key, None)
+    logger.info(f"[FRIENDS] Загружено {len(ids)} друзей для user_id={user_id}")
     return ids
 
 CHAT_NAMES = {
@@ -548,8 +555,7 @@ def callback():
     db_exec("INSERT OR REPLACE INTO user_tokens(user_id, access_token) VALUES (?, ?)", (user_id, encrypt_token(data["access_token"])))
     logger.info(f"[AUTH] Успешная авторизация user_id={user_id}")
 
-    # После успешной авторизации сбрасываем кеш проверок этого пользователя,
-    # чтобы все проверки прошли заново с новым токеном
+    # После успешной авторизации сбрасываем кеш проверок этого пользователя
     with CHECK_CACHE_LOCK:
         for key in [k for k in CHECK_CACHE if k[1] == user_id]:
             CHECK_CACHE.pop(key, None)
@@ -699,13 +705,23 @@ def _check_action_impl(api, user_id, chat_type, target_link):
                 if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
                 raise
 
-        # Проверка дружбы через кешированный список друзей.
-        # Один запрос friends.get вместо friends.areFriends на каждую ссылку.
         if chat_type == "friend":
             if owner == user_id: return CheckResult.UNKNOWN
             friends_set = get_user_friends_set(api, user_id)
-            if friends_set is None: return CheckResult.UNKNOWN
-            return CheckResult.DONE if owner in friends_set else CheckResult.NOT_DONE
+            if friends_set is not None:
+                return CheckResult.DONE if owner in friends_set else CheckResult.NOT_DONE
+            # Запасной путь: точечная проверка, если список друзей не получили
+            try:
+                response = api_call(api.friends.areFriends, user_ids=str(owner))
+                if response and response[0].get("friend_status") in {1, 2, 3}:
+                    return CheckResult.DONE
+                if response:
+                    return CheckResult.NOT_DONE
+            except AuthenticationRequired:
+                return CheckResult.AUTH_REQUIRED
+            except VerificationUnavailable as exc:
+                logger.warning(f"[FRIENDS] areFriends не удался user_id={user_id} target={owner}: {exc}")
+            return CheckResult.UNKNOWN
     except AuthenticationRequired: return CheckResult.AUTH_REQUIRED
     except VerificationUnavailable: return CheckResult.UNKNOWN
     return CheckResult.UNKNOWN
@@ -850,7 +866,6 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (int(parts[1]),))
         reply("VIP удален.")
     elif cmd == "/resetcache":
-        # Ручная очистка кеша проверок (для диагностики)
         with CHECK_CACHE_LOCK:
             CHECK_CACHE.clear()
             FRIENDS_CACHE.clear()
@@ -1289,7 +1304,7 @@ def main():
 
     for t in REQUIRED_THREADS: t.start()
 
-    logger.info("Бот успешно запущен")
+    logger.info("Бот успешно запущен (версия: кеш друзей v2)")
 
     backoff = 5
     while not STOP_EVENT.is_set():
