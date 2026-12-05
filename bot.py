@@ -82,6 +82,11 @@ STOP_EVENT = threading.Event()
 REQUIRED_THREADS = []
 LOG_ERROR_COUNTER = {}
 
+# Защита от флуда
+FLOOD_WINDOW = 5
+FLOOD_LIMIT = 3
+user_message_times = {}
+
 CHAT_NAMES = {
     "like": "Лайки 15/5 | Хаген",
     "repost": "Репосты 15/5 | Хаген",
@@ -106,6 +111,15 @@ CHAT_LINKS = {
     "subscribe": ["https://vk.me/join/AZQ1d3ZmCyrkdBtTwskaYHAb"],
     "friend": ["https://vk.me/join/AZQ1d_l1ZCr87F1TsepJuxEl"],
 }
+
+WELCOME_PHOTOS = {
+    'like': '-243802986_5',
+    'repost': '-243802986_4',
+    'subscribe': '-243802986_3',
+    'friend': '-243802986_6',
+    'comment': '-243802986_2'
+}
+photo_cache = {}
 
 DB_LOCK = threading.RLock()
 API_LOCK = threading.Lock()
@@ -251,23 +265,11 @@ def api_call(method, **kwargs):
             if code in {6, 9, 10} and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
-
-            err_key = f"VK_ERROR_{code}"
-            LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
-            if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
-                logger.warning(f"Ошибка VK API (code={code}). Повторений: {LOG_ERROR_COUNTER[err_key]}")
-
             raise VerificationUnavailable() from None
         except requests.RequestException:
             if attempt < 2:
                 time.sleep(attempt + 1)
                 continue
-
-            err_key = "VK_NETWORK_TIMEOUT"
-            LOG_ERROR_COUNTER[err_key] = LOG_ERROR_COUNTER.get(err_key, 0) + 1
-            if LOG_ERROR_COUNTER[err_key] == 1 or LOG_ERROR_COUNTER[err_key] % 50 == 0:
-                logger.warning(f"Сетевая ошибка ВК. Повторений: {LOG_ERROR_COUNTER[err_key]}")
-
             raise VerificationUnavailable() from None
 
 # =====================================================================
@@ -302,9 +304,9 @@ def deletion_loop():
             time.sleep(0.1)
             vk.messages.delete(peer_id=peer_id, cmids=str(cmid), delete_for_all=1)
         except ApiError as exc:
-            logger.warning(f"Не удалось удалить сообщение: peer_id={peer_id} cmid={cmid} vk_code={getattr(exc, 'code', None)}")
+            pass
         except Exception:
-            logger.exception("Ошибка при удалении сообщения")
+            pass
 
 def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=None, delete_after=None):
     kwargs_base = {"peer_id": peer_id, "message": text, "dont_parse_links": 1}
@@ -325,13 +327,10 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
             break
         except ApiError as e:
             code = getattr(e, "code", None)
-            if code in {901, 902, 7}:
-                logger.warning(f"Постоянная ошибка отправки (code={code}), повтор отменен.")
-                return None
+            if code in {901, 902, 7}: return None
             if attempt < 2: time.sleep(2)
             else: return None
         except Exception as e:
-            logger.error(f"Ошибка отправки сообщения: {e}")
             if attempt < 2: time.sleep(2)
             else: return None
 
@@ -351,7 +350,7 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
                 if items:
                     cmid = items[0].get("conversation_message_id")
             except Exception:
-                logger.exception("Сообщение отправлено, но не удалось получить cmid")
+                pass
     elif isinstance(result, dict):
         cmid = result.get("conversation_message_id")
 
@@ -393,7 +392,7 @@ def ask_authorization(vk, peer_id, user_id):
     logger.info(f"[AUTH] Запрос авторизации для user_id={user_id}")
     kb = VkKeyboard(inline=True)
     kb.add_openlink_button("Авторизоваться", link=get_auth_url(user_id))
-    send_msg(vk, peer_id, "Требуется авторизация.\n\nНажмите кнопку, подтвердите доступ и пришлите ссылку повторно.", keyboard=kb, track_user_id=user_id, delete_after=MESSAGE_TTL)
+    send_msg(vk, peer_id, "⚠️ Для проверки ваших лайков/подписок нужно подтвердить доступ.\n\nНажмите кнопку ниже и пришлите ссылку еще раз.", keyboard=kb, track_user_id=user_id, delete_after=MESSAGE_TTL)
 
 app = Flask(__name__)
 app.url_map.strict_slashes = False
@@ -420,12 +419,8 @@ def health():
         db_exec("SELECT 1", fetch=True)
         with database() as conn:
             processing = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'processing'").fetchone()[0]
-            if processing > WORKER_COUNT * 2:
-                logger.error(f"Health: Слишком много задач в processing ({processing}), возможен сбой.")
-                return "Processing overload", 503
-    except Exception:
-        logger.exception("Ошибка проверки доступности базы")
-        return "Database error", 503
+            if processing > WORKER_COUNT * 2: return "Processing overload", 503
+    except Exception: return "Database error", 503
     return "OK", 200
 
 @app.route("/callback", methods=["GET", "POST"])
@@ -439,10 +434,7 @@ def callback():
         session = conn.execute("SELECT user_id, code_verifier FROM auth_sessions WHERE state = ? AND created_at >= ?", (state, int(time.time()) - AUTH_SESSION_TTL)).fetchone()
         if session: conn.execute("DELETE FROM auth_sessions WHERE state = ?", (state,))
 
-    if not session:
-        logger.warning(f"[AUTH] Сессия истекла для state={state[:5]}...")
-        return "Сессия истекла", 400
-
+    if not session: return "Сессия истекла", 400
     user_id, verifier = session
 
     payload = {"grant_type": "authorization_code", "code": code, "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI, "code_verifier": verifier, "device_id": device_id, "state": state}
@@ -450,27 +442,19 @@ def callback():
 
     try:
         response = requests.post("https://id.vk.ru/oauth2/auth", data=payload, timeout=(10, 20))
-        if response.status_code != 200:
-            logger.warning(f"[AUTH] Ошибка сервера авторизации: {response.status_code}")
-            return "Ошибка сервера авторизации", 502
+        if response.status_code != 200: return "Ошибка сервера авторизации", 502
         data = response.json()
         if not isinstance(data, dict): return "Некорректный ответ", 502
-    except Exception:
-        logger.exception("[AUTH] Не удалось связаться с VK ID")
-        return "Не удалось связаться с VK ID", 502
+    except Exception: return "Не удалось связаться с VK ID", 502
 
-    if not data.get("access_token"):
-        logger.warning(f"[AUTH] VK ID отклонил авторизацию для user_id={user_id}")
-        return "VK ID отклонил авторизацию", 400
-    if str(data.get("user_id")) != str(user_id):
-        logger.warning(f"[AUTH] Попытка авторизации чужого аккаунта: {data.get('user_id')} != {user_id}")
-        return "Другой аккаунт", 403
+    if not data.get("access_token"): return "VK ID отклонил авторизацию", 400
+    if str(data.get("user_id")) != str(user_id): return "Другой аккаунт", 403
 
     db_exec("INSERT OR REPLACE INTO user_tokens(user_id, access_token) VALUES (?, ?)", (user_id, encrypt_token(data["access_token"])))
     logger.info(f"[AUTH] Успешная авторизация user_id={user_id}")
     try:
         vk = create_vk_api().get_api()
-        send_msg(vk, user_id, "Авторизация успешна. Пришлите ссылку ещё раз.")
+        send_msg(vk, user_id, "✅ Авторизация успешна!\n\nПришлите вашу ссылку еще раз.")
     except Exception: pass
     return "Авторизация прошла успешно. Вернитесь в VK."
 
@@ -503,15 +487,12 @@ def normalize_link(text, vk):
 
     if not re.fullmatch(r"[A-Za-z0-9_.]+", path): return None
     
-    # Пытаемся распознать через API
     resolved = api_call(vk.utils.resolveScreenName, screen_name=path)
     if resolved:
         if resolved.get("type") == "user": return f"https://vk.com/id{resolved['object_id']}"
         if resolved.get("type") in {"group", "page"}: return f"https://vk.com/club{resolved['object_id']}"
     
-    # Если API не смог, делаем HTTP-запрос для коротких ссылок
     try:
-        logger.info(f"[HTTP_RESOLVE] Попытка разрешить короткую ссылку: {path}")
         session = get_http_session()
         response = session.get(f"https://vk.com/{path}", allow_redirects=True, timeout=5)
         final_url = response.url
@@ -522,10 +503,8 @@ def normalize_link(text, vk):
             kind, owner, item = redirect_match.group(1).lower(), int(redirect_match.group(2)), int(redirect_match.group(3) or 0)
             if kind in {"club", "public", "id"} and owner <= 0: return None
             canonical = f"https://vk.com/{kind}{owner}"
-            logger.info(f"[HTTP_RESOLVE] Успешно: {path} -> {canonical}")
             return canonical
-    except Exception as e:
-        logger.warning(f"[HTTP_RESOLVE] Ошибка при разрешении {path}: {e}")
+    except Exception: pass
         
     return None
 
@@ -592,12 +571,10 @@ def check_action(api, user_id, chat_type, target_link):
                 except ApiError as e:
                     if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
                     raise
-            else:
-                return CheckResult.DONE
+            else: return CheckResult.DONE
         if chat_type == "repost":
             for page in range(MAX_REPOST_PAGES):
-                try:
-                    response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
+                try: response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
                 except VerificationUnavailable: return CheckResult.UNKNOWN
                 items = response.get("items", [])
                 for post in items:
@@ -613,9 +590,7 @@ def check_action(api, user_id, chat_type, target_link):
             try:
                 if kind not in ["club", "public"]:
                     resolved = api_call(api.utils.resolveScreenName, screen_name=target_link.split("/")[-1])
-                    if resolved and resolved.get("type") == "group":
-                        owner = resolved["object_id"]
-                
+                    if resolved and resolved.get("type") == "group": owner = resolved["object_id"]
                 response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
                 return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
             except ApiError as e:
@@ -644,8 +619,12 @@ def get_main_keyboard():
     return kb
 
 def get_welcome_text(chat_type):
-    name = CHAT_NAMES.get(chat_type, "чате")
-    return f"Добро пожаловать в {name}!\n\nОтправьте ссылку на ваш пост или профиль, чтобы добавить её в очередь."
+    name = CHAT_NAMES.get(chat_type, "нашем чате")
+    return (
+        f"🚀 Добро пожаловать в {name}!\n\n"
+        "Чтобы добавить свою ссылку, выполните обязательные условия (VIP + очередь).\n"
+        "📜 Ознакомьтесь с правилами и отправьте ссылку!"
+    )
 
 def get_how_it_works_text():
     return "Как это работает:\n1. Отправьте ссылку.\n2. Бот проверит ваши лайки/репосты.\n3. Ссылка встанет в очередь."
@@ -663,24 +642,38 @@ def get_payload_command(message):
         return None
 
 def get_welcome_photo(vk, chat_type):
+    post_id = WELCOME_PHOTOS.get(chat_type)
+    if not post_id: return None
+    if post_id in photo_cache: return photo_cache[post_id]
+    
+    try:
+        res = vk.wall.getById(posts=post_id)
+        if res and isinstance(res, list) and len(res) > 0:
+            post = res[0]
+            if 'attachments' in post:
+                for att in post['attachments']:
+                    if att['type'] == 'photo':
+                        photo = att['photo']
+                        attach_str = f"photo{photo['owner_id']}_{photo['id']}"
+                        if 'access_key' in photo: attach_str += f"_{photo['access_key']}"
+                        photo_cache[post_id] = attach_str
+                        return attach_str
+    except Exception: pass
     return None
 
 def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     parts = text.split()
     cmd = parts[0].lower()
     
-    def reply(msg): send_msg(vk, peer_id, msg, track_user_id=user_id, delete_after=300)
+    def reply(msg): 
+        # Скрываем команды админа (удаляем через 30 сек)
+        send_msg(vk, peer_id, msg, track_user_id=user_id, delete_after=30)
 
     if cmd == "/addvip" and len(parts) >= 2:
         raw_link = parts[1]
-        
-        # [FIX] Прогоняем ссылку через нормализатор, чтобы сохранить полную ссылку
         link = normalize_link(raw_link, vk)
-        if not link:
-            return reply("❌ Не удалось распознать ссылку. Пришлите полную ссылку вида vk.com/club12345.")
-            
-        if "clip" in link:
-            reply("⚠️ Внимание! ВК не позволяет проверять лайки на клипы. Рекомендую использовать ссылки на посты (wall).")
+        if not link: return reply("❌ Не удалось распознать ссылку.")
+        if "clip" in link: reply("⚠️ ВК не позволяет проверять лайки на клипы. Лучше используйте посты (wall).")
             
         days = int(parts[2]) if len(parts) > 2 else 0
         expires = int(time.time()) + (days * 86400) if days > 0 else 0
@@ -739,7 +732,6 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         send_msg(vk, peer_id, f"❌ {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
         return False
 
-    logger.info(f"[QUEUE_ADD] user_id={user_id} chat={chat_type} pos={position}")
     msg = f"✅ Успешно!\nВаша ссылка добавлена в очередь.\n\n🔗 Ссылка: {link}\n📍 Ваша позиция: {position} из {QUEUE_LIMIT}\n\n⏳ *Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} новых чужих публикаций.*"
     send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), track_user_id=user_id)
     return True
@@ -789,10 +781,9 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
                 send_msg(vk, peer_id, "❌ У вас закрытый профиль. Бот не сможет проверить ваши действия.", track_user_id=user_id, delete_after=MESSAGE_TTL)
                 db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
                 return
-        except Exception:
-            pass
+        except Exception: pass
 
-    # ДАЕМ 20 СЕКУНД НА ОБНОВЛЕНИЕ КЭША ВК (ЛАЙКИ И ПОДПИСКИ)
+    # ДАЕМ 20 СЕКУНД НА ОБНОВЛЕНИЕ КЭША ВК
     time.sleep(20)
 
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
@@ -854,6 +845,9 @@ def worker_loop(worker_id):
             logger.exception(f"Ошибка в воркере {worker_id} при обработке задачи {task_id}")
             db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
 
+# =====================================================================
+# ОБРАБОТКА СООБЩЕНИЙ (С ЗАЩИТОЙ ОТ ФЛУДА)
+# =====================================================================
 def process_message(vk, event):
     try:
         message = event.obj.message
@@ -861,13 +855,24 @@ def process_message(vk, event):
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
 
-        if is_banned(user_id) and not is_admin(user_id):
-            return
+        if is_banned(user_id) and not is_admin(user_id): return
 
         text = message.get("text", "").strip()
         cmid = message.get("conversation_message_id")
         message_id = cmid or message.get("id")
         now = time.time()
+
+        # Защита от флуда (только для обычных юзеров)
+        if not is_admin(user_id):
+            with STATE_LOCK:
+                times = user_message_times.get(user_id, [])
+                times = [t for t in times if now - t < FLOOD_WINDOW]
+                times.append(now)
+                user_message_times[user_id] = times
+                
+                if len(times) > FLOOD_LIMIT:
+                    # Если юзер флудит, игнорируем
+                    return
 
         with STATE_LOCK:
             if message_id:
@@ -881,7 +886,8 @@ def process_message(vk, event):
 
         if lower in {"/start", "начать", "привет"}:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, get_welcome_text(chat_type), keyboard=get_main_keyboard(), attachment=get_welcome_photo(vk, chat_type), track_user_id=user_id)
+            photo = get_welcome_photo(vk, chat_type)
+            send_msg(vk, peer_id, get_welcome_text(chat_type), keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
             return
 
         if command == "our_chats" or "наши чаты" in lower:
@@ -907,12 +913,13 @@ def process_message(vk, event):
             send_msg(vk, peer_id, rules_text(), track_user_id=user_id, delete_after=300)
             return
 
-        # Обрабатываем команды админа ДО проверки на ЛС
+        # Админ-команды
         if text.startswith("/") and is_admin(user_id):
+            # Удаляем само сообщение с командой
+            if cmid: schedule_delete(peer_id, cmid, 0)
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        # Обработка ЛС
         if chat_type == "private":
             return
 
@@ -970,14 +977,12 @@ def backup_database():
         check_conn = sqlite3.connect(backup_path)
         check_conn.execute("SELECT 1")
         check_conn.close()
-
-        logger.info(f"Резервная копия базы создана и проверена: {backup_path}")
+        logger.info(f"Резервная копия базы создана: {backup_path}")
 
         backups = sorted([f for f in os.listdir(backup_dir) if f.startswith("bot_backup_")])
         if len(backups) > 3:
             for old_file in backups[:-3]:
                 os.remove(os.path.join(backup_dir, old_file))
-                logger.info(f"Удалена старая резервная копия: {old_file}")
     except Exception:
         logger.exception("Ошибка при создании резервной копии базы")
 
@@ -1030,21 +1035,9 @@ def maintenance_loop():
                     with database() as conn:
                         conn.execute("PRAGMA quick_check")
                     last_db_check = time.time()
-                except Exception:
-                    logger.exception("Ошибка проверки целостности базы")
-                    last_db_check = time.time()
-
+                except Exception: logger.exception("Ошибка проверки целостности базы")
         except Exception:
             logger.exception("Ошибка фонового обслуживания базы")
-
-        if int(time.time()) % 600 < 60:
-            try:
-                with database() as conn:
-                    pending = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'pending'").fetchone()[0]
-                    processing = conn.execute("SELECT COUNT(*) FROM task_queue WHERE status = 'processing'").fetchone()[0]
-                logger.info(f"Метрики: В ожидании задач: {pending}, В обработке: {processing}, Очередь удалений: {len(delete_heap)}")
-            except Exception:
-                pass
 
         STOP_EVENT.wait(60)
 
@@ -1056,36 +1049,16 @@ def handle_sigterm(signum, frame):
     STOP_EVENT.set()
     with delete_condition:
         delete_condition.notify_all()
-    try:
-        lock_file = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "bot.lock")
-        if os.path.exists(lock_file):
-            os.remove(lock_file)
-    except Exception: pass
 
 def validate_settings():
     missing = [name for name, value in (("VK_TOKEN", VK_TOKEN), ("VK_CLIENT_ID", CLIENT_ID)) if not value]
-    if missing:
-        raise RuntimeError("Не заданы обязательные переменные: " + ", ".join(missing))
-    if GROUP_ID <= 0 or ADMIN_ID <= 0:
-        raise RuntimeError("VK_GROUP_ID и ADMIN_ID должны быть положительными.")
-    if not 1 <= PORT <= 65535:
-        raise RuntimeError("PORT должен быть от 1 до 65535.")
+    if missing: raise RuntimeError("Не заданы обязательные переменные: " + ", ".join(missing))
+    if GROUP_ID <= 0 or ADMIN_ID <= 0: raise RuntimeError("VK_GROUP_ID и ADMIN_ID должны быть положительными.")
+    if not 1 <= PORT <= 65535: raise RuntimeError("PORT должен быть от 1 до 65535.")
     parsed = urlparse(REDIRECT_URI)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise RuntimeError("VK_REDIRECT_URI должен быть полным HTTPS-адресом.")
-
-def acquire_lock():
-    lock_file = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "bot.lock")
-    lock_fd = open(lock_file, 'w')
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except IOError:
-        logger.critical("ОШИБКА: Другой экземпляр бота уже запущен! Остановка.")
-        sys.exit(1)
-    return lock_fd
+    if parsed.scheme != "https" or not parsed.netloc: raise RuntimeError("VK_REDIRECT_URI должен быть полным HTTPS-адресом.")
 
 def main():
-    lock_fd = acquire_lock()
     validate_settings()
     init_db()
 
