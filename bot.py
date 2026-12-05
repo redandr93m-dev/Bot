@@ -509,7 +509,7 @@ def normalize_link(text, vk):
         if resolved.get("type") == "user": return f"https://vk.com/id{resolved['object_id']}"
         if resolved.get("type") in {"group", "page"}: return f"https://vk.com/club{resolved['object_id']}"
     
-    # [FIX] Если API не смог, делаем HTTP-запрос для коротких ссылок
+    # Если API не смог, делаем HTTP-запрос для коротких ссылок
     try:
         logger.info(f"[HTTP_RESOLVE] Попытка разрешить короткую ссылку: {path}")
         session = get_http_session()
@@ -593,7 +593,6 @@ def check_action(api, user_id, chat_type, target_link):
                     if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
                     raise
             else:
-                # ВК не позволяет проверить лайк на клипы через API, поэтому пропускаем
                 return CheckResult.DONE
         if chat_type == "repost":
             for page in range(MAX_REPOST_PAGES):
@@ -670,15 +669,22 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
     parts = text.split()
     cmd = parts[0].lower()
     
-    # [FIX] Ответы админа удаляются через 5 минут, чтобы не мусорить
     def reply(msg): send_msg(vk, peer_id, msg, track_user_id=user_id, delete_after=300)
 
     if cmd == "/addvip" and len(parts) >= 2:
-        link = parts[1]
+        raw_link = parts[1]
+        
+        # [FIX] Прогоняем ссылку через нормализатор, чтобы сохранить полную ссылку
+        link = normalize_link(raw_link, vk)
+        if not link:
+            return reply("❌ Не удалось распознать ссылку. Пришлите полную ссылку вида vk.com/club12345.")
+            
         if "clip" in link:
             reply("⚠️ Внимание! ВК не позволяет проверять лайки на клипы. Рекомендую использовать ссылки на посты (wall).")
+            
         days = int(parts[2]) if len(parts) > 2 else 0
         expires = int(time.time()) + (days * 86400) if days > 0 else 0
+        
         db_exec(f"INSERT INTO vip_{chat_type} (link, type, expires_at) VALUES (?, ?, ?)", (link, chat_type, expires))
         reply(f"✅ VIP добавлен: {link} (на {days} дн.)")
     elif cmd == "/clearvip":
@@ -698,6 +704,10 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         if len(parts) != 2: return reply("Формат: /del ID")
         db_exec(f"DELETE FROM queue_{chat_type} WHERE id = ?", (int(parts[1]),))
         reply("Удалено из очереди.")
+    elif cmd == "/delvip":
+        if len(parts) != 2: return reply("Формат: /delvip ID")
+        db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (int(parts[1]),))
+        reply("VIP удален.")
 
 # =====================================================================
 # ОЧЕРЕДЬ И ВОРКЕРЫ
@@ -879,37 +889,31 @@ def process_message(vk, event):
             lines = ["Наши чаты:\n"]
             for kind, links in CHAT_LINKS.items():
                 if links: lines.append(f"{CHAT_NAMES[kind]}:\n{links[0]}\n")
-            send_msg(vk, peer_id, "\n".join(lines), track_user_id=user_id)
+            send_msg(vk, peer_id, "\n".join(lines), track_user_id=user_id, delete_after=300)
             return
 
         if command == "how_it_works" or "как это работает" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, get_how_it_works_text(), track_user_id=user_id)
+            send_msg(vk, peer_id, get_how_it_works_text(), track_user_id=user_id, delete_after=300)
             return
 
         if command == "vip_info" or "заказать vip" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, f"Для покупки VIP напишите администратору:\n{ADMIN_LINK}", track_user_id=user_id)
+            send_msg(vk, peer_id, f"Для покупки VIP напишите администратору:\n{ADMIN_LINK}", track_user_id=user_id, delete_after=300)
             return
 
         if command == "rules" or "правила чата" in lower:
             clear_user_messages(vk, peer_id, user_id)
-            send_msg(vk, peer_id, rules_text(), track_user_id=user_id, delete_after=MESSAGE_TTL) # [FIX] Добавлено удаление
+            send_msg(vk, peer_id, rules_text(), track_user_id=user_id, delete_after=300)
             return
 
-        # [FIX] Сначала обрабатываем команды админа (работает и в ЛС, и в чатах)
+        # Обрабатываем команды админа ДО проверки на ЛС
         if text.startswith("/") and is_admin(user_id):
             handle_admin_command(vk, peer_id, user_id, text, chat_type)
             return
 
-        # [FIX] Обработка ЛС: бот отвечает только на кнопку "Наши чаты"
+        # Обработка ЛС
         if chat_type == "private":
-            if command == "our_chats" or "наши чаты" in lower:
-                clear_user_messages(vk, peer_id, user_id)
-                lines = ["Наши чаты:\n"]
-                for kind, links in CHAT_LINKS.items():
-                    if links: lines.append(f"{CHAT_NAMES[kind]}:\n{links[0]}\n")
-                send_msg(vk, peer_id, "\n".join(lines), track_user_id=user_id, delete_after=MESSAGE_TTL)
             return
 
         if not LINK_PATTERN.search(text):
