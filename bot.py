@@ -56,6 +56,14 @@ PORT = int(os.environ.get("PORT", "80"))
 DB_PATH = os.environ.get("DB_PATH", "/data/bot.db" if os.path.isdir("/data") else "bot.db")
 ENCRYPTION_KEY = os.environ.get("TOKEN_ENCRYPTION_KEY", "").strip()
 
+SERVICE_TOKENS = [
+    os.environ.get("USER_TOKEN_1", "").strip(),
+    os.environ.get("USER_TOKEN_2", "").strip(),
+]
+SERVICE_TOKENS = [t for t in SERVICE_TOKENS if t]
+SERVICE_TOKEN_INDEX = 0
+SERVICE_TOKEN_LOCK = threading.Lock()
+
 if not ENCRYPTION_KEY:
     logger.critical("КРИТИЧЕСКАЯ ОШИБКА: Переменная TOKEN_ENCRYPTION_KEY не задана! Бот остановлен.")
     raise RuntimeError("TOKEN_ENCRYPTION_KEY is missing.")
@@ -256,6 +264,15 @@ def get_http_session():
 
 def create_vk_api(token=None):
     return vk_api.VkApi(token=token or VK_TOKEN, api_version="5.199", session=get_http_session())
+
+def get_service_api():
+    global SERVICE_TOKEN_INDEX
+    if not SERVICE_TOKENS:
+        return None
+    with SERVICE_TOKEN_LOCK:
+        SERVICE_TOKEN_INDEX = (SERVICE_TOKEN_INDEX + 1) % len(SERVICE_TOKENS)
+        token = SERVICE_TOKENS[SERVICE_TOKEN_INDEX]
+    return create_vk_api(token).get_api()
 
 def api_call(method, **kwargs):
     global LAST_API_CALL
@@ -583,57 +600,113 @@ def comments_contain_action(api, kind, owner, item, user_id):
         if (page + 1) * 100 >= total: return CheckResult.UNKNOWN if has_nested_replies else CheckResult.NOT_DONE
     return CheckResult.UNKNOWN
 
+def check_profile_subscription(api, user_id, target_user_id):
+    if user_id == target_user_id:
+        return CheckResult.NOT_DONE
+
+    page_size = 1000
+    max_pages = 10
+
+    for page in range(max_pages):
+        response = api_call(api.users.getFollowers, user_id=target_user_id, offset=page * page_size, count=page_size)
+        if not isinstance(response, dict): return CheckResult.UNKNOWN
+        items = response.get("items")
+        total = response.get("count")
+        if not isinstance(items, list) or not isinstance(total, int): return CheckResult.UNKNOWN
+        for follower in items:
+            follower_id = follower.get("id") if isinstance(follower, dict) else follower
+            if str(follower_id) == str(user_id): return CheckResult.DONE
+        fetched = page * page_size + len(items)
+        if fetched >= total: return CheckResult.NOT_DONE
+        if not items: return CheckResult.UNKNOWN
+    return CheckResult.UNKNOWN
+
+def check_repost(api, user_id, owner_id, post_id):
+    for page in range(MAX_REPOST_PAGES):
+        response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
+        if not isinstance(response, dict): return CheckResult.UNKNOWN
+        items = response.get("items")
+        total = response.get("count")
+        if not isinstance(items, list) or not isinstance(total, int): return CheckResult.UNKNOWN
+        for post in items:
+            originals = list(post.get("copy_history") or [])
+            while originals:
+                original = originals.pop()
+                if original.get("owner_id") == owner_id and original.get("id") == post_id: return CheckResult.DONE
+                originals.extend(original.get("copy_history") or [])
+        fetched = page * 100 + len(items)
+        if fetched >= total: return CheckResult.NOT_DONE
+        if not items: return CheckResult.UNKNOWN
+    return CheckResult.UNKNOWN
+
 def check_action(api, user_id, chat_type, target_link):
     parsed = parse_link(target_link)
-    if not parsed: return CheckResult.UNKNOWN
+    if not parsed or not link_allowed(chat_type, target_link): return CheckResult.UNKNOWN
     kind, owner, item = parsed
-    
-    if not link_allowed(chat_type, target_link):
-        return CheckResult.UNKNOWN
 
     try:
         if chat_type == "like":
-            return CheckResult.DONE 
-            
-        if chat_type == "repost":
-            for page in range(MAX_REPOST_PAGES):
-                try: response = api_call(api.wall.get, owner_id=user_id, count=100, offset=page * 100, filter="owner")
-                except VerificationUnavailable: return CheckResult.UNKNOWN
-                items = response.get("items", [])
-                for post in items:
-                    for original in post.get("copy_history", []):
-                        if original.get("owner_id") == owner and original.get("id") == item: return CheckResult.DONE
-                total = response.get("count")
-                if not items: return CheckResult.NOT_DONE
-                if total is None: return CheckResult.UNKNOWN
-                if (page + 1) * 100 >= total: return CheckResult.NOT_DONE
-            return CheckResult.UNKNOWN
-            
-        if chat_type == "comment": return comments_contain_action(api, kind, owner, item, user_id)
-        
-        if chat_type == "subscribe":
+            donor_api = get_service_api()
+            if not donor_api:
+                return CheckResult.UNKNOWN
+
             try:
-                if kind not in ["club", "public"]:
-                    resolved = api_call(api.utils.resolveScreenName, screen_name=target_link.split("/")[-1])
-                    if resolved and resolved.get("type") == "group": owner = resolved["object_id"]
-                response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
-                return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
-            except ApiError as e:
-                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
-                raise
+                response = api_call(
+                    donor_api.likes.getList, 
+                    type="post", 
+                    owner_id=owner, 
+                    item_id=item, 
+                    count=1000
+                )
                 
+                if not isinstance(response, dict):
+                    return CheckResult.UNKNOWN
+                
+                liked_users = response.get("items", [])
+                return CheckResult.DONE if user_id in liked_users else CheckResult.NOT_DONE
+                
+            except Exception as e:
+                logger.error(f"Ошибка проверки лайка через донорский токен: {e}")
+                return CheckResult.UNKNOWN
+
+        if chat_type == "repost":
+            return check_repost(api, user_id, owner, item)
+
+        if chat_type == "comment":
+            return comments_contain_action(api, kind, owner, item, user_id)
+
+        if chat_type == "subscribe":
+            if kind in {"club", "public"}:
+                response = api_call(api.groups.isMember, group_id=abs(owner), user_id=user_id)
+                if isinstance(response, dict): response = response.get("member")
+                if response not in (0, 1): return CheckResult.UNKNOWN
+                return CheckResult.DONE if response == 1 else CheckResult.NOT_DONE
+            if kind == "id":
+                return check_profile_subscription(api, user_id, owner)
+            return CheckResult.UNKNOWN
+
         if chat_type == "friend":
-            if owner == user_id: return CheckResult.UNKNOWN
-            try:
-                response = api_call(api.friends.areFriends, user_ids=str(owner))
-                if not response: return CheckResult.UNKNOWN
-                return CheckResult.DONE if response[0].get("friend_status") in {1, 2, 3} else CheckResult.NOT_DONE
-            except ApiError as e:
-                if getattr(e, "code", None) == 15: return CheckResult.UNKNOWN
-                raise
+            if owner == user_id: return CheckResult.NOT_DONE
+            response = api_call(api.friends.areFriends, user_ids=str(owner))
+            if not isinstance(response, list) or not response: return CheckResult.UNKNOWN
+            status = response[0].get("friend_status")
+            if status in {1, 3}: return CheckResult.DONE
+            if status in {0, 2}: return CheckResult.NOT_DONE
+            return CheckResult.UNKNOWN
+
     except AuthenticationRequired: return CheckResult.AUTH_REQUIRED
     except VerificationUnavailable: return CheckResult.UNKNOWN
+    except ApiError: return CheckResult.UNKNOWN
+    except requests.RequestException: return CheckResult.UNKNOWN
     return CheckResult.UNKNOWN
+
+def get_vip_check_type(chat_type, link):
+    parsed = parse_link(link)
+    if not parsed: return None
+    kind, _, _ = parsed
+    if kind in {"club", "public", "id"}: return "subscribe"
+    if link_allowed(chat_type, link): return chat_type
+    return None
 
 # =====================================================================
 # КЛАВИАТУРЫ И ТЕКСТЫ
@@ -729,6 +802,11 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
 
     gen_plural, nom_plural = QUEUE_PLURALS.get(chat_type, ("ссылок", "ссылки"))
 
+    if cmd == "/resetcache":
+        photo_cache.clear()
+        reply("🧹 Кеш приветственных фото очищен.")
+        return
+
     if cmd == "/addvip" and len(parts) >= 2:
         raw_link = parts[1]
         link = normalize_link(raw_link, vk)
@@ -765,11 +843,6 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         if len(parts) != 2: return reply("Формат: /delvip ID")
         db_exec(f"DELETE FROM vip_{chat_type} WHERE id = ?", (int(parts[1]),))
         reply("VIP удален.")
-    elif cmd == "/resetcache":
-        with CHECK_CACHE_LOCK:
-            CHECK_CACHE.clear()
-            FRIENDS_CACHE.clear()
-        reply("🧹 Кеш проверок очищен.")
 
 # =====================================================================
 # ОЧЕРЕДЬ И ВОРКЕРЫ
@@ -875,9 +948,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
     for row in vip_rows:
         target = row[0]
-
-        if chat_type in {"like", "repost"}:
-            continue
 
         result = check_action(api, user_id, chat_type, target)
 
@@ -1222,7 +1292,7 @@ def main():
 
     for t in REQUIRED_THREADS: t.start()
 
-    logger.info("Бот успешно запущен")
+    logger.info("Бот успешно запущен (с донорскими токенами)")
 
     backoff = 5
     while not STOP_EVENT.is_set():
