@@ -127,7 +127,6 @@ last_command_times = {}
 tracked_messages = {}
 http_local = threading.local()
 
-# Вспомогательная функция для красивых названий в зависимости от чата
 def get_link_label(chat_type):
     return {
         "like": "Пост",
@@ -314,7 +313,6 @@ def deletion_loop():
         except Exception: pass
 
 def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=None, delete_after=None):
-    # Убрали dont_parse_links, чтобы все ссылки в тексте кликались автоматически
     kwargs_base = {"peer_id": peer_id, "message": text}
     if keyboard: kwargs_base["keyboard"] = keyboard.get_keyboard()
     if attachment: kwargs_base["attachment"] = attachment
@@ -732,15 +730,15 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
         rows = db_exec(f"SELECT id, link FROM queue_{chat_type} ORDER BY id ASC", fetch=True)
         if not rows: return reply("Очередь пуста.")
         
-        # Правильный синтаксис ссылок: [URL|Текст]
-        links_list = "\n".join([f"{r[0]}. [{r[1]}|{label}]" for r in rows])
+        # Выводим чистые ссылки. ВК сам сделает их кликабельными!
+        links_list = "\n".join([f"{r[0]}. {r[1]}" for r in rows])
         reply(f"📋 Очередь {label.lower()}ов:\n\n{links_list}")
     elif cmd == "/vip":
         if chat_type not in CHAT_TYPES: return reply("Только в чатах.")
         rows = db_exec(f"SELECT id, link FROM vip_{chat_type} ORDER BY id ASC", fetch=True)
         if not rows: return reply("VIP пуст.")
         
-        links_list = "\n".join([f"💎 [{r[1]}|VIP {label}]" for r in rows])
+        links_list = "\n".join([f"💎 VIP {label}: {r[1]}" for r in rows])
         reply(f"Обязательные {label.lower()}ы:\n\n{links_list}")
     elif cmd == "/del":
         if len(parts) != 2: return reply("Формат: /del ID")
@@ -844,8 +842,6 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
     send_msg(vk, peer_id, "⏳ Начинаю проверку ваших заданий, ожидайте...", track_user_id=user_id, delete_after=30)
 
-    label = get_link_label(chat_type)
-
     # --- ПРОВЕРКА VIP ---
     vip_rows = db_exec(f"SELECT link FROM vip_{chat_type} WHERE expires_at = 0 OR expires_at > ? ORDER BY id ASC", (int(time.time()),), fetch=True)
     failed_vip = []
@@ -871,7 +867,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
     if failed_vip:
         parts = [f"❌ Вы не выполнили VIP-условия!\nПожалуйста, выполните задания и пришлите ссылку заново:\n"]
         for i, target in enumerate(failed_vip, start=1): 
-            parts.append(f"{i}. [{target}|👉 Перейти]") 
+            parts.append(f"{i}. {target}") 
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
@@ -906,7 +902,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
     if failed_queue:
         parts = [f"❌ Вы не выполнили задания из очереди!\nВыполните их и пришлите ссылку заново:\n"]
         for i, target in enumerate(failed_queue, start=1): 
-            parts.append(f"{i}. [{target}|👉 Перейти]")
+            parts.append(f"{i}. {target}")
         clear_user_messages(vk, peer_id, user_id)
         send_msg(vk, peer_id, "\n".join(parts), track_user_id=user_id, delete_after=MESSAGE_TTL)
         db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
