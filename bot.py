@@ -524,7 +524,8 @@ def run_flask():
 # =====================================================================
 # ССЫЛКИ
 # =====================================================================
-LINK_PATTERN = re.compile(r"(?:(?:https?://)?(?:m\.)?vk\.(?:com|ru)/)[^\s<>]+", re.IGNORECASE)
+# УЛУЧШЕННАЯ РЕГУЛЯРКА: ищем любые ссылки
+LINK_PATTERN = re.compile(r"(https?://[^\s]+|www\.[^\s]+)", re.IGNORECASE)
 OBJECT_PATTERN = re.compile(r"^(wall|video|clip|club|public|id)(-?\d+)(?:_(\d+))?$", re.IGNORECASE)
 
 def normalize_link(text, vk):
@@ -533,6 +534,11 @@ def normalize_link(text, vk):
     raw = match.group(0).rstrip(".,;!)]}")
     if not raw.lower().startswith(("http://", "https://")): raw = "https://" + raw
     parsed = urlparse(raw)
+    
+    # Если это не ВК - возвращаем как есть (чтобы бот выдал ошибку "Нужна ссылка на ВК")
+    if "vk.com" not in parsed.netloc and "vk.ru" not in parsed.netloc:
+        return raw
+
     path = parsed.path.strip("/")
     match = OBJECT_PATTERN.fullmatch(path)
     if match:
@@ -838,6 +844,10 @@ def process_message(vk, event):
     try:
         message = event.obj.message
         if message.get("out"): return
+        
+        # ИГНОРИРУЕМ СИСТЕМНЫЕ СООБЩЕНИЯ (вход/выход/приглашение)
+        if message.get("action"): return
+
         peer_id, user_id = message["peer_id"], message["from_id"]
         if user_id <= 0: return
         if user_id != ADMIN_ID and is_banned(user_id): return
