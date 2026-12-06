@@ -872,7 +872,7 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
 
     if error:
         user_name = get_user_name(user_id)
-        send_msg(vk, peer_id, f"❌ [id{user_id}|{user_name}], {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
+        send_msg(vk, peer_id, f"⚠️ [id{user_id}|{user_name}], {error}", track_user_id=user_id, delete_after=MESSAGE_TTL)
         return False
 
     photo = get_welcome_photo(vk, chat_type)
@@ -882,7 +882,8 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link):
         f"✅ [id{user_id}|{user_name}], всё выполнено.\n"
         f"✅ Ждём, через {NEW_FOREIGN_LINKS_REQUIRED} публикаций.\n"
         f"✅ Спасибо, за Вашу активность.\n\n"
-        f"📍 Ваша позиция в очереди: {position} из {QUEUE_LIMIT}"
+        f"🔗 Ваша ссылка: {link}\n"
+        f"📊 Ваша позиция в очереди: {position} из {QUEUE_LIMIT}"
     )
     
     send_msg(vk, peer_id, msg, keyboard=get_main_keyboard(), attachment=photo, track_user_id=user_id)
@@ -931,7 +932,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
             user_info = api_call(api.users.get, user_ids=str(user_id), fields="is_closed")
             if user_info and user_info[0].get("is_closed"):
                 user_name = get_user_name(user_id)
-                send_msg(vk, peer_id, f"❌ [id{user_id}|{user_name}], у вас закрытый профиль. Бот не сможет проверить ваши действия.", track_user_id=user_id, delete_after=MESSAGE_TTL)
+                send_msg(vk, peer_id, f"⚠️ [id{user_id}|{user_name}], у вас закрытый профиль. Бот не сможет проверить ваши действия.", track_user_id=user_id, delete_after=MESSAGE_TTL)
                 db_exec("UPDATE task_queue SET status = 'failed' WHERE id = ?", (task_id,))
                 return
         except Exception: pass
@@ -962,7 +963,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
     if failed_vip:
         parts = [
-            f"👋 [id{user_id}|{user_name}], к сожалению, вы пока не выполнили все VIP-условия.\n",
+            f"⚠️ [id{user_id}|{user_name}], к сожалению, вы пока не выполнили все VIP-условия.\n",
             "👇 Пожалуйста, подпишитесь на эти сообщества/профили и пришлите ссылку заново:\n"
         ]
         for i, target in enumerate(failed_vip, start=1):
@@ -1004,7 +1005,7 @@ def process_task(vk, task_id, user_id, peer_id, chat_type, link):
 
     if failed_queue:
         parts = [
-            f"👋 [id{user_id}|{user_name}], осталось выполнить несколько условий из очереди.\n",
+            f"⚠️ [id{user_id}|{user_name}], осталось выполнить несколько условий из очереди.\n",
             "👇 Подпишитесь на эти ссылки и пришлите свою ссылку снова:\n"
         ]
         for i, target in enumerate(failed_queue, start=1):
@@ -1292,7 +1293,7 @@ def main():
 
     for t in REQUIRED_THREADS: t.start()
 
-    logger.info("Бот успешно запущен (с донорскими токенами)")
+    logger.info("Бот успешно запущен")
 
     backoff = 5
     while not STOP_EVENT.is_set():
