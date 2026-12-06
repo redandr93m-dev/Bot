@@ -16,7 +16,6 @@ import time
 from contextlib import contextmanager
 from enum import Enum
 from urllib.parse import urlencode, urlparse
-
 import requests
 import vk_api
 from cryptography.fernet import Fernet, InvalidToken
