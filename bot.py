@@ -16,6 +16,7 @@ import time
 from contextlib import contextmanager
 from enum import Enum
 from urllib.parse import urlencode, urlparse
+
 import requests
 import vk_api
 from cryptography.fernet import Fernet, InvalidToken
@@ -132,14 +133,6 @@ ALLOWED_LINK_TYPES = {
     "comment": {"wall", "video", "clip"},
     "subscribe": {"club", "public"},
     "friend": {"id"},
-}
-
-QUEUE_PLURALS = {
-    "like": ("постов", "посты"),
-    "repost": ("постов", "посты"),
-    "comment": ("постов/видео", "посты/видео"),
-    "subscribe": ("групп", "группы"),
-    "friend": ("профилей", "профили"),
 }
 
 def validate_settings():
@@ -346,6 +339,7 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
     kwargs = {"peer_id": peer_id, "message": text, "random_id": random.randint(1, 2147483647)}
     if keyboard: kwargs["keyboard"] = keyboard.get_keyboard()
     if attachment: kwargs["attachment"] = attachment
+    
     result = None
     for attempt in range(3):
         try:
@@ -357,20 +351,20 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
         except Exception:
             if attempt == 2: return None
             time.sleep(2)
+            
     if not result: return None
 
     cmid = None
-    if isinstance(result, int):
-        if track_user_id or delete_after is not None:
-            try:
-                response = vk.messages.getById(message_ids=str(result))
-                for item in response.get("items", []):
-                    if item.get("peer_id") == peer_id:
-                        cmid = item.get("conversation_message_id")
-                        break
-            except Exception: pass
-    elif isinstance(result, dict):
+    if isinstance(result, dict):
         cmid = result.get("conversation_message_id")
+    elif isinstance(result, int):
+        try:
+            response = vk.messages.getById(message_ids=str(result))
+            for item in response.get("items", []):
+                if item.get("peer_id") == peer_id:
+                    cmid = item.get("conversation_message_id")
+                    break
+        except Exception: pass
 
     if cmid and track_user_id:
         with STATE_LOCK:
@@ -378,7 +372,10 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
             entries = tracked_messages.setdefault(key, [])
             entries.append((cmid, time.time()))
             tracked_messages[key] = entries[-10:]
-    if cmid and delete_after is not None: schedule_delete(peer_id, cmid, delete_after)
+            
+    if cmid and delete_after is not None: 
+        schedule_delete(peer_id, cmid, delete_after)
+        
     return result
 
 def clear_user_messages(vk, peer_id, user_id):
@@ -437,8 +434,15 @@ def get_welcome_text(chat_type, user_id):
             "4️⃣ Отправь боту ссылку на свою группу.\n\n"
             "👇 Нажми на кнопку ниже, чтобы посмотреть очередь или правила."
         )
-    name = CHAT_NAMES.get(chat_type, "нашем чате")
-    return (f"👋 [id{user_id}|Привет]!\n\n🚀 Добро пожаловать в {name}!\n\nЧтобы добавить свою ссылку, выполните обязательные условия.\n📜 Ознакомьтесь с правилами и отправьте ссылку!")
+    
+    return (
+        f"👋 [id{user_id}|Привет]!\n\n"
+        "🧪 Добро пожаловать в нашу тестовую лабораторию!\n\n"
+        "Этот чат пока работает в тестовом режиме. Иногда бот может «задуматься» или выдать ошибку.\n\n"
+        f"Если что-то сломалось — не пугайтесь! Просто сообщите нам: [id{ADMIN_ID}|написать админу].\n\n"
+        "🎁 Бонус: За нахождение 3-х реальных багов или ошибок мы подарим вам VIP на неделю бесплатно!\n\n"
+        "Спасибо, что помогаете нам становиться лучше!"
+    )
 
 def get_main_keyboard():
     kb = VkKeyboard(one_time=False)
@@ -523,7 +527,6 @@ def run_flask():
 # =====================================================================
 # ССЫЛКИ
 # =====================================================================
-# УЛУЧШЕННАЯ РЕГУЛЯРКА: ищем любые ссылки
 LINK_PATTERN = re.compile(r"(https?://[^\s]+|www\.[^\s]+)", re.IGNORECASE)
 OBJECT_PATTERN = re.compile(r"^(wall|video|clip|club|public|id)(-?\d+)(?:_(\d+))?$", re.IGNORECASE)
 
@@ -534,7 +537,6 @@ def normalize_link(text, vk):
     if not raw.lower().startswith(("http://", "https://")): raw = "https://" + raw
     parsed = urlparse(raw)
     
-    # Если это не ВК - возвращаем как есть (чтобы бот выдал ошибку "Нужна ссылка на ВК")
     if "vk.com" not in parsed.netloc and "vk.ru" not in parsed.netloc:
         return raw
 
@@ -566,8 +568,11 @@ def link_allowed(chat_type, link):
     kind, _, _ = parsed
     return kind in ALLOWED_LINK_TYPES.get(chat_type, set())
 
+def link_type_description(chat_type):
+    return {"like": "ссылку на запись", "repost": "ссылку на запись", "comment": "ссылку на запись или видео", "subscribe": "ссылку на сообщество", "friend": "ссылку на профиль"}.get(chat_type, "ссылку")
+
 # =====================================================================
-# ПРОВЕРКА ДЕЙСТВИЙ (С ДОНОРСКИМИ ТОКЕНАМИ)
+# ПРОВЕРКА ДЕЙСТВИЙ
 # =====================================================================
 def comment_has_enough_words(text):
     text = re.sub(r"\[[^|\]]+\|([^\]]+)\]", r"\1", text or "")
@@ -679,13 +684,19 @@ def add_to_queue(vk, peer_id, chat_type, user_id, link, task_id=None):
     with database(write=True) as conn:
         if task_id is not None:
             already = bool(conn.execute("SELECT 1 FROM applied_tasks WHERE task_id = ?", (task_id,)).fetchone())
+        
         if not already:
             if not admin:
-                last_event = conn.execute("SELECT id FROM queue_events WHERE chat_type = ? AND user_id = ? ORDER BY id DESC LIMIT 1", (chat_type, user_id)).fetchone()
-                if last_event:
-                    newer = conn.execute("SELECT COUNT(*) FROM queue_events WHERE chat_type = ? AND id > ? AND user_id != ?", (chat_type, last_event[0], user_id)).fetchone()[0]
-                    remaining = NEW_FOREIGN_LINKS_REQUIRED - newer
-                    if remaining > 0: error = f"Снова прислать ссылку вы сможете после {remaining} чужих публикаций."
+                total_queue = conn.execute(f"SELECT COUNT(*) FROM queue_{chat_type} WHERE user_id != ?", (user_id,)).fetchone()[0]
+                
+                if total_queue < QUEUE_LIMIT:
+                    last_event = conn.execute("SELECT id FROM queue_events WHERE chat_type = ? AND user_id = ? ORDER BY id DESC LIMIT 1", (chat_type, user_id)).fetchone()
+                    if last_event:
+                        newer = conn.execute("SELECT COUNT(*) FROM queue_events WHERE chat_type = ? AND id > ? AND user_id != ?", (chat_type, last_event[0], user_id)).fetchone()[0]
+                        remaining = NEW_FOREIGN_LINKS_REQUIRED - newer
+                        if remaining > 0: 
+                            error = f"Снова прислать ссылку вы сможете после {NEW_FOREIGN_LINKS_REQUIRED} чужих публикаций (осталось: {remaining})."
+            
             if not error:
                 conn.execute(f"DELETE FROM queue_{chat_type} WHERE link = ? AND user_id = ?", (link, user_id))
                 conn.execute(f"INSERT INTO queue_{chat_type} (user_id, link, type) VALUES (?, ?, ?)", (user_id, link, chat_type))
@@ -843,8 +854,6 @@ def process_message(vk, event):
     try:
         message = event.obj.message
         if message.get("out"): return
-        
-        # ИГНОРИРУЕМ СИСТЕМНЫЕ СООБЩЕНИЯ (вход/выход/приглашение)
         if message.get("action"): return
 
         peer_id, user_id = message["peer_id"], message["from_id"]
@@ -930,9 +939,6 @@ def process_message(vk, event):
     except Exception:
         logger.exception("Ошибка обработки сообщения")
 
-def link_type_description(chat_type):
-    return {"like": "ссылку на запись", "repost": "ссылку на запись", "comment": "ссылку на запись или видео", "subscribe": "ссылку на сообщество", "friend": "ссылку на профиль"}.get(chat_type, "ссылку")
-
 # =====================================================================
 # АДМИНКА
 # =====================================================================
@@ -975,7 +981,13 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             table = f"queue_{chat_type}" if cmd == "/queue" else f"vip_{chat_type}"
             rows = db_exec(f"SELECT id, link FROM {table} ORDER BY id ASC", fetch=True)
             if not rows: return reply("Список пуст.")
-            reply("\n".join(f"{r[0]}. {r[1]}" for r in rows))
+            
+            # Красивая нумерация с 1 + реальный ID в скобках
+            lines = []
+            for index, r in enumerate(rows, start=1):
+                lines.append(f"{index}. {r[1]} (ID: {r[0]})")
+                
+            reply("\n".join(lines))
 
         elif cmd in {"/del", "/delvip"}:
             if len(parts) != 2: return reply(f"Формат: {cmd} ID")
