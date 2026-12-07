@@ -331,7 +331,10 @@ def deletion_loop():
             try:
                 if STOP_EVENT.wait(0.1): break
                 vk.messages.delete(peer_id=peer_id, cmids=str(cmid), delete_for_all=1)
-            except Exception: pass
+            except ApiError as e:
+                logger.error(f"[DELETE] Ошибка ВК: {e}")
+            except Exception as e:
+                logger.error(f"[DELETE] Ошибка: {e}")
     finally:
         close_http_session()
 
@@ -360,11 +363,16 @@ def send_msg(vk, peer_id, text, keyboard=None, attachment=None, track_user_id=No
     elif isinstance(result, int):
         try:
             response = vk.messages.getById(message_ids=str(result))
-            for item in response.get("items", []):
-                if item.get("peer_id") == peer_id:
-                    cmid = item.get("conversation_message_id")
-                    break
-        except Exception: pass
+            items = response.get("items", [])
+            if items:
+                for item in items:
+                    if item.get("peer_id") == peer_id:
+                        cmid = item.get("conversation_message_id")
+                        break
+            else:
+                logger.error(f"[SEND] Не удалось получить cmid для сообщения {result}")
+        except Exception as e:
+            logger.error(f"[SEND] Ошибка getById: {e}")
 
     if cmid and track_user_id:
         with STATE_LOCK:
@@ -448,7 +456,8 @@ def get_main_keyboard():
     kb = VkKeyboard(one_time=False)
     kb.add_button("⭐ ЗАКАЗАТЬ ВИП ⭐", color=VkKeyboardColor.POSITIVE, payload={"cmd": "vip_info"})
     kb.add_line()
-    kb.add_button("НАШИ ЧАТЫ", color=VkKeyboardColor.PRIMARY, payload={"cmd": "our_chats"})
+    # kb.add_button("НАШИ ЧАТЫ", color=VkKeyboardColor.PRIMARY, payload={"cmd": "our_chats"})
+    # kb.add_button("ПРАВИЛА ЧАТА", color=VkKeyboardColor.PRIMARY, payload={"cmd": "rules"})
     kb.add_button("ПРАВИЛА ЧАТА", color=VkKeyboardColor.PRIMARY, payload={"cmd": "rules"})
     return kb
 
@@ -982,7 +991,6 @@ def handle_admin_command(vk, peer_id, user_id, text, chat_type):
             rows = db_exec(f"SELECT id, link FROM {table} ORDER BY id ASC", fetch=True)
             if not rows: return reply("Список пуст.")
             
-            # Красивая нумерация с 1 + реальный ID в скобках
             lines = []
             for index, r in enumerate(rows, start=1):
                 lines.append(f"{index}. {r[1]} (ID: {r[0]})")
