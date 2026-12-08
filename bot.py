@@ -76,7 +76,8 @@ CHECK_LINKS_COUNT = 15
 NEW_FOREIGN_LINKS_REQUIRED = 5
 AUTH_SESSION_TTL = 900
 TASK_TTL = 1800
-MESSAGE_TTL = 180
+MESSAGE_TTL = 180           # 3 минуты (для обычных сообщений)
+AUTH_MESSAGE_TTL = 240      # 4 минуты (специально для сообщения авторизации)
 COMMAND_COOLDOWN = 3
 MAX_COMMENT_PAGES = 5
 MAX_REPOST_PAGES = 5
@@ -427,7 +428,8 @@ def ask_authorization(vk, peer_id, user_id, chat_type="subscribe"):
         "👇 Нажми кнопку ниже, разреши доступ и пришли свою ссылку еще раз!"
     )
     photo = PHOTO_IDS.get(chat_type)
-    send_msg(vk, peer_id, text, keyboard=kb, attachment=photo, track_user_id=user_id, delete_after=MESSAGE_TTL)
+    # ИСПОЛЬЗУЕМ AUTH_MESSAGE_TTL (4 минуты = 240 секунд)
+    send_msg(vk, peer_id, text, keyboard=kb, attachment=photo, track_user_id=user_id, delete_after=AUTH_MESSAGE_TTL)
 
 def get_welcome_text(chat_type, user_id):
     if chat_type == "subscribe":
@@ -456,8 +458,6 @@ def get_main_keyboard():
     kb = VkKeyboard(one_time=False)
     kb.add_button("⭐ ЗАКАЗАТЬ ВИП ⭐", color=VkKeyboardColor.POSITIVE, payload={"cmd": "vip_info"})
     kb.add_line()
-    # kb.add_button("НАШИ ЧАТЫ", color=VkKeyboardColor.PRIMARY, payload={"cmd": "our_chats"})
-    # kb.add_button("ПРАВИЛА ЧАТА", color=VkKeyboardColor.PRIMARY, payload={"cmd": "rules"})
     kb.add_button("ПРАВИЛА ЧАТА", color=VkKeyboardColor.PRIMARY, payload={"cmd": "rules"})
     return kb
 
